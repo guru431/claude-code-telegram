@@ -368,36 +368,33 @@ class SessionExporter:
         import re
         from html import escape as html_escape
 
-        html = html_escape(markdown, quote=False)
+        def inline(text: str) -> str:
+            escaped = html_escape(text, quote=False)
 
-        # Headers — operate on the *escaped* string so user text can never
-        # introduce angle brackets that survive into the output. Convert per
-        # line (longest marker first) so an arbitrary number of message headers
-        # are each wrapped in a properly closed tag.
-        def _wrap_headers(match: "re.Match[str]") -> str:
-            hashes, text = match.group(1), match.group(2)
-            level = len(hashes)
-            return f"<h{level}>{text}</h{level}>"
+            def format_span(match: re.Match[str]) -> str:
+                if match[1] is not None:
+                    return f"<code>{match[1]}</code>"
+                bold = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", match[2])
+                return f"<strong>{bold}</strong>"
 
-        html = re.sub(r"^(#{1,3}) (.*)$", _wrap_headers, html, flags=re.MULTILINE)
+            return re.sub(r"`([^`\n]+)`|\*\*([^*]+)\*\*", format_span, escaped)
 
-        # Bold
-
-        html = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", html)
-
-        # Code blocks
-        html = re.sub(r"`([^`]+)`", r"<code>\1</code>", html)
-
-        # Line breaks and paragraphs
-        html = html.replace("\n\n", "</p>\n<p>")
-        html = f"<p>{html}</p>"
-
-        # Clean up empty paragraphs
-        html = html.replace("<p></p>", "")
-        html = html.replace("<p><h", "<h")
-        html = re.sub(r"</h([1-3])></p>", r"</h\1>", html)
-
-        # Horizontal rules
-        html = html.replace("<p>---</p>", "<hr>")
-
-        return html
+        blocks = []
+        paragraph: list[str] = []
+        for line in markdown.splitlines():
+            heading = re.fullmatch(r"(#{1,3}) (.*)", line)
+            rule = line.strip() == "---"
+            if line.strip() and heading is None and not rule:
+                paragraph.append(line)
+                continue
+            if paragraph:
+                blocks.append("<p>" + inline("\n".join(paragraph)) + "</p>")
+                paragraph.clear()
+            if heading is not None:
+                level = len(heading[1])
+                blocks.append(f"<h{level}>{inline(heading[2])}</h{level}>")
+            elif rule:
+                blocks.append("<hr>")
+        if paragraph:
+            blocks.append("<p>" + inline("\n".join(paragraph)) + "</p>")
+        return "\n".join(blocks)

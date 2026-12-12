@@ -388,10 +388,8 @@ _WRAPPER_OPERAND_FLAGS: dict[str, Set[str]] = {
         "-u",
         "-g",
         "-C",
-        "-D",
         "-h",
         "-p",
-        "-R",
         "-r",
         "-t",
         "-T",
@@ -400,10 +398,8 @@ _WRAPPER_OPERAND_FLAGS: dict[str, Set[str]] = {
         "--user",
         "--group",
         "--close-from",
-        "--chdir",
         "--host",
         "--prompt",
-        "--chroot",
         "--role",
         "--type",
         "--command-timeout",
@@ -412,7 +408,7 @@ _WRAPPER_OPERAND_FLAGS: dict[str, Set[str]] = {
     },
     "doas": {"-u", "-C"},
     "time": {"-f", "--format"},
-    "env": {"-u", "--unset", "-C", "--chdir"},
+    "env": {"-u", "--unset"},
     "xargs": {
         "-I",
         "-i",
@@ -443,6 +439,13 @@ _WRAPPER_CODE_STRING_FLAGS: dict[str, Set[str]] = {
     "env": {"-S", "--split-string"},
 }
 
+# The checker resolves relative operands from the run's working directory.
+# A launcher must keep that directory and the filesystem root in effect.
+_WRAPPER_DIRECTORY_FLAGS: dict[str, Set[str]] = {
+    "env": {"-C", "--chdir"},
+    "sudo": {"-D", "-R", "--chdir", "--chroot"},
+}
+
 # Wrapper flags whose operand is a real filesystem path: ``xargs -a FILE`` reads
 # FILE. It was being dropped unchecked, so ``xargs -a /etc/shadow …`` read
 # outside the root without tripping any check. Boundary-check it before
@@ -469,7 +472,7 @@ def _strip_launcher_wrappers(cmd_tokens: list[str]) -> _StrippedCommand:
     ``tokens`` begins with the command that actually runs.
 
     A wrapper's own operands are not all inert: ``denial`` is set when one of
-    them is a shell command string the checker cannot analyze, and
+    them changes the path context or contains an opaque command string, and
     ``path_operands`` collects the ones that name a file, for the caller to
     boundary-check.
     """
@@ -477,22 +480,41 @@ def _strip_launcher_wrappers(cmd_tokens: list[str]) -> _StrippedCommand:
     while cmd_tokens and Path(cmd_tokens[0]).name in _LAUNCHER_WRAPPERS:
         wrapper = Path(cmd_tokens[0]).name
         code_flags = _WRAPPER_CODE_STRING_FLAGS.get(wrapper, set())
+        directory_flags = _WRAPPER_DIRECTORY_FLAGS.get(wrapper, set())
         path_flags = _WRAPPER_PATH_OPERAND_FLAGS.get(wrapper, set())
         operand_flags = _WRAPPER_OPERAND_FLAGS.get(wrapper, set())
+        value_flags = code_flags | directory_flags | path_flags | operand_flags
         cmd_tokens = cmd_tokens[1:]
         # Skip the wrapper's own option flags (``-n``, ``-c2``, ``-f``, …) and
         # any standalone value that follows a separated flag (``-n 10``).
         while cmd_tokens and cmd_tokens[0].startswith("-"):
             flag = cmd_tokens[0]
             cmd_tokens = cmd_tokens[1:]
+            if flag == "--":
+                break
             name, sep, inline = flag.partition("=")
-            # A short flag may carry its value in the same token
-            # (``-S'rm -rf /'``, ``-a/etc/shadow``); normalise that form.
-            if name not in code_flags | path_flags and len(flag) > 2:
-                for short in code_flags | path_flags:
-                    if len(short) == 2 and flag.startswith(short):
-                        name, sep, inline = short, "=", flag[2:]
+            # A short option can follow other short options in the same token.
+            # The first option that takes a value consumes the rest of the token.
+            if not name.startswith("--") and len(name) > 2:
+                for index, option in enumerate(flag[1:], 1):
+                    short = f"-{option}"
+                    if short in value_flags:
+                        name, sep, inline = (
+                            short,
+                            "=",
+                            flag[index + 1 :].removeprefix("="),
+                        )
+                        if not inline:
+                            sep = ""
                         break
+
+            if name in directory_flags:
+                return _StrippedCommand(
+                    [],
+                    f"Directory boundary cannot be verified when '{wrapper} {name}' "
+                    "changes the working directory or filesystem root",
+                    path_operands,
+                )
 
             if name in code_flags:
                 return _StrippedCommand(

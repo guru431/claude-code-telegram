@@ -173,6 +173,21 @@ class NotificationService:
                     if event is not _SHUTDOWN:
                         dropped += 1
                         dropped_ids.append(event.id)
+                if self.db_manager:
+                    # The workers have stopped. Release their claims without
+                    # advancing any checkpoint or shortening a retry backoff.
+                    try:
+                        async with self.db_manager.get_connection() as conn:
+                            await conn.execute(
+                                "UPDATE notification_outbox SET retry_at = ? "
+                                "WHERE retry_at IS NULL AND NOT failed_permanently",
+                                (datetime.now(UTC).isoformat(),),
+                            )
+                            await conn.commit()
+                    except sqlite3.Error:
+                        logger.exception(
+                            "Could not reschedule interrupted notifications"
+                        )
                 logger.error(
                     "Notification service stop timed out",
                     timeout_seconds=_STOP_TIMEOUT_SECONDS,
@@ -215,14 +230,15 @@ class NotificationService:
         if not self.db_manager:
             return
         where = (
-            " WHERE retry_at IS NOT NULL AND datetime(retry_at) <= datetime(?)"
+            " AND retry_at IS NOT NULL AND datetime(retry_at) <= datetime(?)"
             if only_due
             else ""
         )
         params = (datetime.now(UTC).isoformat(),) if only_due else ()
         async with self.db_manager.get_connection() as conn:
             cursor = await conn.execute(
-                "UPDATE notification_outbox SET retry_at = NULL"
+                "UPDATE notification_outbox SET retry_at = NULL "
+                "WHERE NOT failed_permanently"
                 + where
                 + " RETURNING event_id, chat_id, parse_mode, source, "
                 "originating_event_id",
@@ -363,18 +379,14 @@ class NotificationService:
         if wait_time > 0:
             await asyncio.sleep(wait_time)
 
-        # Redact high-confidence secrets before delivery (untrusted/verbatim
-        # webhook + scheduled responses), then split (Telegram limit: 4096 chars).
-        text = redact_secrets(event.text)
-        chunks = self._split_message(text)
         key = event.id, chat_id
         chunk_index = 0
         if self.db_manager:
             async with self.db_manager.get_connection() as conn:
                 cursor = await conn.execute(
                     "SELECT chunks, next_chunk FROM notification_outbox "
-                    "WHERE event_id = ? AND chat_id = ?",
-                    (event.id, chat_id),
+                    "WHERE event_id = ? AND chat_id = ? AND NOT failed_permanently",
+                    key,
                 )
                 pending = await cursor.fetchone()
             if pending is None:
@@ -383,7 +395,10 @@ class NotificationService:
                 return "already_delivered"
             chunks = json.loads(pending["chunks"])
             chunk_index = max(pending["next_chunk"], self._accepted.get(key, 0))
+        else:
+            chunks = self._split_message(redact_secrets(event.text))
 
+        first_chunk = chunk_index
         try:
             for chunk_index in range(chunk_index, len(chunks)):
                 await self._send_chunk(chat_id, chunks[chunk_index], event)
@@ -415,14 +430,17 @@ class NotificationService:
             logger.info(
                 "Notification sent",
                 chat_id=chat_id,
-                text_length=len(text),
-                chunks=len(chunks),
+                text_length=sum(
+                    len(chunks[i]) for i in range(first_chunk, len(chunks))
+                ),
+                chunks=len(chunks) - first_chunk,
                 originating_event=event.originating_event_id,
             )
             return "delivered"
         except (TelegramError, ValueError) as e:
             retry_at = None
-            if not isinstance(e, (BadRequest, Forbidden, ValueError)):
+            permanent = isinstance(e, (BadRequest, Forbidden, ValueError))
+            if not permanent:
                 retry_at = (
                     datetime.now(UTC) + timedelta(seconds=DELIVERY_RETRY_SECONDS)
                 ).isoformat()
@@ -430,23 +448,23 @@ class NotificationService:
                 try:
                     async with self.db_manager.get_connection() as conn:
                         await conn.execute(
-                            "UPDATE notification_outbox SET retry_at = ?, last_error = ? "
+                            "UPDATE notification_outbox SET retry_at = ?, last_error = ?, "
+                            "failed_permanently = ? "
                             "WHERE event_id = ? AND chat_id = ?",
                             (
                                 retry_at,
                                 redact_secrets(str(e))[:1000],
+                                permanent,
                                 event.id,
                                 chat_id,
                             ),
                         )
                         await conn.commit()
+                    if permanent:
+                        self._accepted.pop(key, None)
                 except sqlite3.Error:
-                    if retry_at is not None:
-                        self._retry_after_sqlite_error(event, chat_id)
-                    else:
-                        logger.exception(
-                            "Could not save permanent notification failure"
-                        )
+                    self._retry_after_sqlite_error(event, chat_id)
+                    return "deferred"
             logger.error(
                 "Failed to send notification",
                 chat_id=chat_id,

@@ -30,6 +30,7 @@ from ..utils.html_format import escape_html, split_telegram_html
 from ..utils.navigation import directory_button, listing_pages
 from ..utils.session_control import (
     export_keyboard,
+    remember_run_session,
     session_button_key,
     short_session_id,
     terminate_user_session,
@@ -516,8 +517,11 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         if claude_response:
-            # Update session ID in context
-            context.user_data["claude_session_id"] = claude_response.session_id
+            remember_run_session(
+                context,
+                claude_response,
+                context.user_data.get("force_new_session", False),
+            )
 
             # Delete status message and send response
             await status_msg.delete()

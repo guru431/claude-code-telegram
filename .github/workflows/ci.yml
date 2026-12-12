@@ -35,10 +35,7 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Lint
-        run: |
-          poetry run black --check src tests
-          poetry run isort --check-only src tests
-          poetry run flake8 src tests
+        run: make lint
 
       - name: Test
         run: make test

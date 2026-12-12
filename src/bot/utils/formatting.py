@@ -249,10 +249,8 @@ class ResponseFormatter:
     def _split_message(self, text: str) -> List[FormattedMessage]:
         """Split long messages while preserving formatting.
 
-        Delegates to the shared :func:`split_telegram_html` splitter so classic
-        mode and the notification service cut text identically -- previously the
-        two had separate implementations that disagreed on whitespace handling
-        and on which tags they reopened across a boundary.
+        Classic replies and notifications share the same whitespace and tag
+        handling. Classic replies use a smaller budget to leave room for prefixes.
         """
         if not text or not text.strip():
             return []

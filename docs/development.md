@@ -41,6 +41,13 @@ This document provides detailed information for developers working on the Claude
 
 ### Daily Development
 
+Tests run from this checkout using the configuration in `pyproject.toml`.
+On Windows with the project virtual environment, run
+`.venv/Scripts/python -m pytest -q`. The scheduled sweep contract and the
+project wiki live in a separate `_boss` checkout. Consult
+`cron/project-registry.json` and `wiki/projects/claude-code-telegram/_log.md`
+on the machine that hosts that checkout when working on the sweep or wiki.
+
 1. **Run tests continuously during development**:
    ```bash
    make test
@@ -149,7 +156,9 @@ We use strict code formatting and quality tools:
 - **Black**: Code formatting with 88-character line length
 - **isort**: Import sorting with Black compatibility
 - **flake8**: Linting with 88-character line length
-- **mypy**: Static type checking with strict settings
+- **mypy**: `make lint` and CI check for new type errors against the existing
+  diagnostics in `scripts/mypy-baseline.txt`. Remove the corresponding lines
+  from the baseline as the types are fixed.
 
 ### Type Hints
 

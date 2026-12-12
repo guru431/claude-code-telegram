@@ -28,6 +28,56 @@ from .types import AgentResponse, StreamCallback, StreamUpdate
 
 logger = structlog.get_logger()
 _USAGE_KEYS = ("inputTokens", "cachedInputTokens", "outputTokens")
+# The CLI and its child processes need OS, login state and connection settings.
+# Bot credentials and provider keys belong to the bot, not the CLI environment.
+_CLI_ENVIRONMENT = frozenset(
+    {
+        "APPDATA",
+        "CODEX_HOME",
+        "COLORTERM",
+        "COMSPEC",
+        "CURL_CA_BUNDLE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LOCALAPPDATA",
+        "LOGNAME",
+        "NODE_EXTRA_CA_CERTS",
+        "PATH",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "SHELL",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TERM",
+        "TMP",
+        "TMPDIR",
+        "USER",
+        "USERNAME",
+        "USERPROFILE",
+        "WINDIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+    }
+)
 _BASE_INSTRUCTIONS = (
     "You are a careful assistant accessed through Telegram. Complete the user's "
     "request and deliver a concise final answer in their language. Progress updates "
@@ -180,36 +230,57 @@ class CodexRPC:
             self.stderr.append(redact_secrets(line.decode("utf-8", "replace").strip()))
 
     async def close(self) -> None:
-        if self.process is not None and self.process.returncode is None:
-            self.process.stdin.close()
-            try:
-                await asyncio.wait_for(self.process.wait(), 3)
-            except asyncio.TimeoutError:
-                await self.abort()
-        for task in self.tasks:
-            task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        try:
+            if self.process is not None and self.process.returncode is None:
+                try:
+                    self.process.stdin.close()
+                    await asyncio.wait_for(self.process.wait(), 3)
+                except (OSError, asyncio.TimeoutError):
+                    await self.abort()
+        finally:
+            for task in self.tasks:
+                task.cancel()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
 
     async def abort(self) -> None:
         """Kill only this run's process tree, including outstanding shell jobs."""
         if self.process is None or self.process.returncode is not None:
             return
-        if os.name == "nt":
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill.exe",
-                "/PID",
-                str(self.process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            await asyncio.wait_for(killer.wait(), 5)
-        else:
-            with contextlib.suppress(ProcessLookupError):
+        try:
+            if os.name == "nt":
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill.exe",
+                    "/PID",
+                    str(self.process.pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    if await asyncio.wait_for(killer.wait(), 5):
+                        raise OSError("taskkill failed")
+                finally:
+                    if killer.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            killer.kill()
+            else:
                 getattr(os, "killpg")(self.process.pid, getattr(signal, "SIGKILL"))
-        await asyncio.wait_for(self.process.wait(), 5)
+        except ProcessLookupError:
+            pass
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning(
+                "Could not terminate Codex process tree", error=type(exc).__name__
+            )
+            with contextlib.suppress(OSError):
+                self.process.kill()
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning(
+                "Could not confirm Codex process exit", error=type(exc).__name__
+            )
 
 
 class CodexManager:
@@ -353,7 +424,11 @@ class CodexManager:
         if session_id and not session_id.startswith(CODEX_PREFIX):
             raise ClaudeProcessError("A Claude session cannot be resumed by Codex")
         readonly = ephemeral
-        env = os.environ.copy()
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if name.upper() in _CLI_ENVIRONMENT
+        }
         if self.config.codex_home:
             env["CODEX_HOME"] = str(self.config.codex_home.expanduser().resolve())
         rpc = CodexRPC(self._command(boundary), cwd, env)
@@ -772,7 +847,7 @@ class CodexManager:
             self.config.codex_cached_input_cost_per_million,
             self.config.codex_output_cost_per_million,
         )
-        cost_known = all(rate is not None for rate in rates)
+        cost_known = bool(totals) and all(rate is not None for rate in rates)
         cost = 0.0
         if cost_known:
             cost = (

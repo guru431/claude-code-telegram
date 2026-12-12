@@ -25,11 +25,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List
 
+import structlog
 from telegram import Document
 
 from src.bot.utils.upload_limits import exceeds_upload_limit, format_file_size
 from src.config import Settings
 from src.security.validators import SecurityValidator
+
+logger = structlog.get_logger()
 
 
 class FileTooLargeError(ValueError):
@@ -364,17 +367,24 @@ class FileHandler:
                         # write through the verified parent and avoid any
                         # TOCTOU between resolve() and open().
                         target_path = extract_dir / file_path
-                        parent_dir = target_path.parent
-                        parent_dir.mkdir(parents=True, exist_ok=True)
-                        resolved_parent = parent_dir.resolve()
                         try:
+                            resolved_parent = target_path.parent.resolve()
                             resolved_parent.relative_to(extract_dir_resolved)
+                            resolved_parent.mkdir(parents=True, exist_ok=True)
                         except ValueError:
+                            continue
+                        except (FileExistsError, NotADirectoryError):
+                            logger.warning(
+                                "Skipping ZIP member with conflicting parent"
+                            )
                             continue
 
                         # Now build the write path using the resolved parent
                         # so the open() can't follow a symlink outside.
                         safe_target = resolved_parent / target_path.name
+                        if safe_target.is_dir():
+                            logger.warning("Skipping ZIP member that names a directory")
+                            continue
 
                         with (
                             zf.open(file_info) as source,

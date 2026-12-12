@@ -373,12 +373,8 @@ async def handle_cd_callback(
         # The directory is already switched above, so a display failure must
         # not turn into an error reply — fall back to the absolute path, as
         # /cd does.
-        relative_base = project_root or settings.approved_directory
-        try:
-            relative_path = new_path.relative_to(relative_base)
-            relative_display = "/" if str(relative_path) == "." else f"{relative_path}/"
-        except ValueError:
-            relative_display = f"{new_path}/"
+        relative_path = _relative_to_root(new_path, settings, context)
+        relative_display = "/" if relative_path == Path(".") else f"{relative_path}/"
 
         # Add navigation buttons
         keyboard = [

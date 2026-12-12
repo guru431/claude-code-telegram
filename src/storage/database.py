@@ -601,6 +601,13 @@ class DatabaseManager:
                     ON notification_outbox(retry_at);
                 """,
             ),
+            (
+                13,
+                """
+                ALTER TABLE notification_outbox ADD COLUMN failed_permanently
+                    BOOLEAN NOT NULL DEFAULT FALSE;
+                """,
+            ),
         ]
 
     async def _init_pool(self):

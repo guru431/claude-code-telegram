@@ -793,17 +793,36 @@ class MessageOrchestrator:
             )
             return {"decision": "accept" if selected == "Approve" else "decline"}
         answers: Dict[str, Any] = {}
-        questions = params.get("questions", [])
+        questions = params.get("questions")
+        if not isinstance(questions, list):
+            return {"answers": answers}
+        questions = [
+            question
+            for question in questions
+            if isinstance(question, dict)
+            and isinstance(question.get("id"), str)
+            and question["id"]
+        ]
         for number, question in enumerate(questions, 1):
-            options = question.get("options") or []
+            raw_options = question.get("options")
+            options = [
+                option
+                for option in (raw_options if isinstance(raw_options, list) else [])
+                if isinstance(option, dict)
+                and isinstance(option.get("label"), str)
+                and option["label"].strip()
+            ]
             choices = [option["label"] for option in options]
-            prompt = f"Question {number}/{len(questions)}\n{question.get('question', 'Codex needs your input')}"
+            question_text = question.get("question")
+            if not isinstance(question_text, str) or not question_text.strip():
+                question_text = "Codex needs your input"
+            prompt = f"Question {number}/{len(questions)}\n{question_text}"
             for index, option in enumerate(options, 1):
                 label = _truncate(option["label"], 90)
-                description = _truncate(option.get("description") or "", 160)
-                prompt += f"\n{index}. {label}" + (
-                    f" — {description}" if description else ""
-                )
+                description = option.get("description")
+                prompt += f"\n{index}. {label}"
+                if isinstance(description, str) and description:
+                    prompt += f" — {_truncate(description, 160)}"
             answer = await self._ask_agent_decision(
                 update,
                 context,
@@ -1068,9 +1087,9 @@ class MessageOrchestrator:
                 logger.warning("Failed to read cost usage", error=str(exc))
         if usage is not None:
             current = usage.get("current", 0.0)
-            limit = usage.get("limit", 0.0)
-            remaining = usage.get("remaining", 0.0)
             reserved = usage.get("reserved", 0.0)
+            limit = usage.get("limit", self.settings.claude_max_cost_per_user)
+            remaining = usage.get("remaining", max(0.0, limit - current - reserved))
             pct = (current / limit * 100) if limit else 0.0
             lines.append(
                 f"💰 <b>Today:</b> ${current:.2f} / ${limit:.2f} ({pct:.0f}%) · "

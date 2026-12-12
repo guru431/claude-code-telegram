@@ -75,13 +75,15 @@ class TestNotificationService:
         await service._deliver(event)
         async with notification_db.get_connection() as conn:
             cursor = await conn.execute(
-                "SELECT next_chunk, retry_at, last_error FROM notification_outbox "
+                "SELECT next_chunk, retry_at, last_error, failed_permanently "
+                "FROM notification_outbox "
                 "WHERE event_id = ?",
                 (event.id,),
             )
             row = await cursor.fetchone()
         assert row["next_chunk"] == 0
         assert row["retry_at"] is None
+        assert row["failed_permanently"]
         assert "Unsupported parse_mode" in row["last_error"]
         mock_bot.send_message.assert_not_awaited()
 
@@ -314,7 +316,7 @@ class TestNotificationService:
     async def test_permanent_error_is_retained_without_repeated_retries(
         self, notification_db, event_bus, mock_bot
     ) -> None:
-        """A blocked chat remains recoverable without hammering Telegram."""
+        """A blocked chat retains diagnostics and is skipped after a restart."""
         sender = NotificationService(event_bus, mock_bot, db_manager=notification_db)
         mock_bot.send_message.side_effect = Forbidden("blocked")
         await sender.handle_response(AgentResponseEvent(chat_id=123, text="pending"))
@@ -323,6 +325,10 @@ class TestNotificationService:
         mock_bot.send_message.assert_awaited_once()
         await sender._requeue_pending(only_due=True)
         assert sender._send_queue.empty()
+        restarted = NotificationService(event_bus, mock_bot, db_manager=notification_db)
+        await restarted.start()
+        await restarted.stop()
+        mock_bot.send_message.assert_awaited_once()
         async with notification_db.get_connection() as conn:
             cursor = await conn.execute(
                 "SELECT next_chunk, last_error FROM notification_outbox"
@@ -354,11 +360,15 @@ class TestNotificationService:
             forced_stop.setattr(service_module, "_STOP_TIMEOUT_SECONDS", 0)
             await sender.stop()
         assert sender._sender_task.cancelled()
+        async with notification_db.get_connection() as conn:
+            cursor = await conn.execute("SELECT retry_at FROM notification_outbox")
+            assert all(row["retry_at"] is not None for row in await cursor.fetchall())
 
         mock_bot.send_message.reset_mock(side_effect=True)
         restarted = NotificationService(event_bus, mock_bot, db_manager=notification_db)
-        await restarted.start()
-        await restarted.stop()
+        await restarted._requeue_pending(only_due=True)
+        while not restarted._send_queue.empty():
+            await restarted._deliver(restarted._send_queue.get_nowait())
         assert sorted(
             (call.kwargs["chat_id"], call.kwargs["text"])
             for call in mock_bot.send_message.call_args_list

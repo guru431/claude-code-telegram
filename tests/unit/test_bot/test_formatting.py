@@ -428,6 +428,7 @@ class TestMarkdownToTelegramHtml:
         [
             ("page", "https://example.com/wiki/Page_(1)", "page"),
             ("a [b] c", "https://example.com", "a [b] c"),
+            ("a (b)", "https://example.com", "a (b)"),
             (
                 "a [**b**] `c`",
                 "https://example.com/(a_(b))",

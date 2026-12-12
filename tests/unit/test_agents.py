@@ -241,6 +241,13 @@ async def test_codex_failure_does_not_repeat_completed_messages(
 async def test_codex_non_success_keeps_completed_and_streaming_text(
     manager, monkeypatch, tmp_path, status
 ):
+    manager.config = manager.config.model_copy(
+        update={
+            "codex_input_cost_per_million": 1.0,
+            "codex_cached_input_cost_per_million": 1.0,
+            "codex_output_cost_per_million": 1.0,
+        }
+    )
     monkeypatch.setattr(
         FakeRPC,
         "events_to_send",
@@ -259,6 +266,7 @@ async def test_codex_non_success_keeps_completed_and_streaming_text(
     result = await manager.execute_command("test", tmp_path)
     assert result.content.endswith("first\n\nsecond")
     assert result.is_error if status == "failed" else result.interrupted
+    assert not result.cost_known
 
 
 async def test_codex_commentary_does_not_replace_final_answer(
@@ -331,6 +339,79 @@ def manager(monkeypatch, settings, state):
         FakeRPC, "config", {"sandbox_mode": None, "mcp_servers": {"unrelated": {}}}
     )
     return CodexManager(settings, SecurityValidator(settings.approved_directory), state)
+
+
+async def test_codex_subprocess_inherits_only_cli_environment(
+    manager, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-bot-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-voice-key")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
+    manager.config.codex_home = tmp_path / "codex"
+    monkeypatch.setattr(
+        FakeRPC,
+        "events_to_send",
+        [event("turn/completed", turn={"status": "completed"})],
+    )
+
+    await manager.execute_command("test", tmp_path)
+
+    env = FakeRPC.instance.env
+    assert env["CODEX_HOME"] == str((tmp_path / "codex").resolve())
+    assert env["HTTPS_PROXY"] == "http://proxy.example"
+    assert "TELEGRAM_BOT_TOKEN" not in env
+    assert "OPENAI_API_KEY" not in env
+
+
+async def test_codex_question_ignores_invalid_questions_and_options(
+    settings, monkeypatch
+):
+    bot = MessageOrchestrator(settings, {})
+    ask = AsyncMock(return_value="Run")
+    monkeypatch.setattr(bot, "_ask_agent_decision", ask)
+
+    result = await bot._agent_request(
+        MagicMock(),
+        MagicMock(),
+        "question",
+        {
+            "questions": [
+                {"question": "No ID"},
+                {
+                    "id": "action",
+                    "options": [{"description": "No label"}, {"label": "Run"}],
+                },
+            ]
+        },
+    )
+
+    assert result == {"answers": {"action": {"answers": ["Run"]}}}
+    ask.assert_awaited_once()
+    assert ask.await_args.args[-1] == ["Run"]
+
+
+async def test_rpc_close_cleans_readers_if_process_exit_times_out(
+    tmp_path, monkeypatch
+):
+    kill_group = MagicMock()
+    monkeypatch.setattr(
+        "src.agents.codex.os", SimpleNamespace(name="posix", killpg=kill_group)
+    )
+    monkeypatch.setattr("src.agents.codex.signal", SimpleNamespace(SIGKILL=9))
+    rpc = CodexRPC(["codex"], tmp_path, {})
+    rpc.process = SimpleNamespace(
+        pid=123,
+        returncode=None,
+        stdin=MagicMock(),
+        wait=AsyncMock(side_effect=asyncio.TimeoutError),
+    )
+    reader = asyncio.create_task(asyncio.Event().wait())
+    rpc.tasks.append(reader)
+
+    await rpc.close()
+
+    kill_group.assert_called_once_with(123, 9)
+    assert reader.cancelled()
 
 
 @pytest.mark.parametrize(

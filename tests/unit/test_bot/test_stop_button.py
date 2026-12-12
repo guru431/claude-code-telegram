@@ -367,29 +367,17 @@ class TestSDKInterrupt:
             content=[TextBlock(text="partial")],
             model="claude-sonnet-4-20250514",
         )
-        result_msg = ResultMessage(
-            subtype="success",
-            duration_ms=100,
-            duration_api_ms=80,
-            is_error=False,
-            num_turns=1,
-            session_id="s1",
-            total_cost_usd=0.01,
-            result="partial",
-        )
-
-        # First message arrives at t=0.05, second at t=0.5
-        # Interrupt fires at t=0.15 (after first msg, during wait for second)
-        client = _mock_client(assistant_msg, result_msg, delay=0.05)
-
         interrupt_event = asyncio.Event()
 
-        async def set_interrupt_soon():
-            await asyncio.sleep(0.08)
+        async def receive_messages():
+            yield assistant_msg
+            # The consumer has stored the partial text and is asking for more.
             interrupt_event.set()
+            await asyncio.Event().wait()
 
+        client = _mock_client()
+        client._query.receive_messages = receive_messages
         with patch("src.claude.sdk_integration.ClaudeSDKClient", return_value=client):
-            asyncio.create_task(set_interrupt_soon())
             response = await sdk_manager.execute_command(
                 prompt="test",
                 working_directory=tmp_path,

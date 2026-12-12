@@ -94,6 +94,25 @@ async def test_continue_shows_error_for_sdk_flagged_error(settings, monkeypatch)
     assert _format_error_message("error_max_turns") in text
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+async def test_continue_consumes_pending_new_only_after_success(
+    settings, monkeypatch, is_error
+):
+    response = _response("result", is_error, "error_max_turns" if is_error else None)
+    monkeypatch.setattr(
+        command, "run_claude_for_user", AsyncMock(return_value=(response, None))
+    )
+    context = _continue_context(settings)
+    context.user_data = {"force_new_session": True}
+
+    await command.continue_session(_continue_update(), context)
+
+    assert context.user_data["force_new_session"] is is_error
+    assert context.user_data.get("claude_session_id") == (
+        None if is_error else response.session_id
+    )
+
+
 async def test_cd_dotdot_with_unnormalised_current_dir_still_confirms(settings):
     """``..`` from a path that is not lexically under the root must not error
     after the directory was already switched."""

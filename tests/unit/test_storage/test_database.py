@@ -115,9 +115,10 @@ class TestDatabaseManager:
                 "chunks",
                 "next_chunk",
                 "retry_at",
+                "failed_permanently",
             } <= columns
             cursor = await conn.execute("SELECT MAX(version) FROM schema_version")
-            assert (await cursor.fetchone())[0] == 12
+            assert (await cursor.fetchone())[0] == 13
 
     async def test_audit_log_has_risk_and_session_columns(self, db_manager):
         """Migration 9 adds risk_level/session_id to audit_log."""

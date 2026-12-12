@@ -49,6 +49,29 @@ async def test_zip_with_directory_entries_extracts(
     assert result.metadata["code_files"] == 2
 
 
+async def test_zip_skips_a_member_when_its_parent_creation_conflicts(
+    handler: FileHandler, tmp_path: Path, monkeypatch
+):
+    handler.temp_dir = tmp_path
+    archive = tmp_path / "project.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("unavailable/input.py", "x = 1\n")
+        zf.writestr("main.py", "print('hello')\n")
+    mkdir = Path.mkdir
+
+    def conflicting_mkdir(path, *args, **kwargs):
+        if path.name == "unavailable":
+            raise FileExistsError(path)
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", conflicting_mkdir)
+
+    result = await handler._process_archive(archive, "Review:")
+
+    assert result.metadata["code_files"] == 1
+    assert "main.py" in result.prompt
+
+
 @pytest.mark.parametrize("suffix, mode", [(".tgz", "w:gz"), (".txz", "w:xz")])
 async def test_short_tar_suffixes_are_archives(
     handler: FileHandler, tmp_path: Path, suffix: str, mode: str

@@ -63,3 +63,24 @@ def test_html_export_does_not_wrap_headings_in_paragraphs() -> None:
         )
         assert f"</h{level}></p>" not in html
         assert f"<h{level}>Heading</h{level}>" in html
+
+
+async def test_html_session_export_keeps_blocks_and_escapes_contents() -> None:
+    exporter = _exporter("session-1")
+    exporter.storage.messages.get_session_messages.return_value = [
+        SimpleNamespace(
+            message_id=1,
+            prompt="A < B",
+            response="**Yes**",
+            timestamp=None,
+            provider="claude",
+        ),
+    ]
+
+    exported = await exporter.export_session(1, "session-1", ExportFormat.HTML)
+
+    assert exported.content.count("<hr>") == 3
+    assert "<hr>\n<h3>You - " in exported.content
+    assert "<hr>\n<h3>Claude - " in exported.content
+    assert "<p>A &lt; B</p>" in exported.content
+    assert "<p><strong>Yes</strong></p>" in exported.content

@@ -18,6 +18,17 @@ class TestCheckBashDirectoryBoundary:
         self.approved = Path("/root/projects")
         self.cwd = Path("/root/projects/myapp")
 
+    @pytest.mark.parametrize(
+        "launcher", ["env -C .", "sudo --chdir=.", "sudo --chroot=."]
+    )
+    def test_launcher_must_keep_validation_directory(self, launcher: str) -> None:
+        valid, error = check_bash_directory_boundary(
+            f"{launcher} echo ok", self.cwd, self.approved
+        )
+
+        assert not valid
+        assert error is not None and "changes the working directory" in error
+
     def test_mkdir_outside_approved_directory(self) -> None:
         valid, error = check_bash_directory_boundary(
             "mkdir -p /root/web1", self.cwd, self.approved
