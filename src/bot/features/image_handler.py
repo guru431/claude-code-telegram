@@ -9,10 +9,11 @@ pixels — an image-content classifier would be guesswork we cannot verify.
 """
 
 import base64
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from telegram import PhotoSize
+from telegram import Message, PhotoSize
 
 from src.bot.utils.upload_limits import exceeds_upload_limit
 from src.config import Settings
@@ -35,6 +36,45 @@ class ProcessedImage:
     base64_data: str
     size: int
     metadata: Optional[Dict[str, Any]] = None
+
+
+photo_group_messages: ContextVar[tuple[Message, ...]] = ContextVar(
+    "photo_group_messages", default=()
+)
+
+
+async def photo_prompt(
+    handler: "ImageHandler", message: Message | None
+) -> tuple[str, list[dict[str, str]]]:
+    messages = photo_group_messages.get() or ((message,) if message is not None else ())
+    if not messages:
+        raise ValueError("No photos to process")
+    attachments = []
+    prompt = ""
+    for index, message in enumerate(messages, 1):
+        image = await handler.process_image(message.photo[-1], message.caption)
+        if index == 1:
+            prompt = image.prompt
+        image_format = (image.metadata or {}).get("format", "png").lower()
+        media_type = {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "gif": "image/gif",
+        }.get(image_format, "image/png")
+        attachments.append({"data": image.base64_data, "media_type": media_type})
+    if len(messages) > 1:
+        captions = [
+            f"Image {index}: {message.caption}"
+            for index, message in enumerate(messages, 1)
+            if message.caption
+        ]
+        prompt = (
+            f"Review these {len(messages)} images together in the order attached."
+            + ("\n\n" + "\n".join(captions) if captions else "")
+        )
+    return prompt, attachments
 
 
 class ImageHandler:

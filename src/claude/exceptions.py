@@ -18,6 +18,7 @@ __all__ = [
     "ClaudeError",
     "ClaudeTimeoutError",
     "ClaudeProcessError",
+    "ClaudeSessionUnavailable",
     "ClaudeParsingError",
     "ClaudeSessionError",
     "ClaudeMCPError",
@@ -26,6 +27,10 @@ __all__ = [
 
 class ClaudeSessionError(ClaudeError):
     """Session management error."""
+
+
+class ClaudeSessionUnavailable(ClaudeProcessError):
+    """A backend rejected a missing session before any work started."""
 
 
 class ClaudeMCPError(ClaudeError):

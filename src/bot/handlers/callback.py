@@ -2,12 +2,21 @@
 
 import asyncio
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import structlog
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+)
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
+from ...agents.storage import session_provider
+from ...agents.types import AgentResponse
 from ...claude.facade import ClaudeIntegration
 from ...config.settings import Settings
 from ...exceptions import SecurityError
@@ -17,9 +26,22 @@ from ...security.validators import SecurityValidator
 from ...utils.constants import TELEGRAM_MAX_MESSAGE_LENGTH
 from ..features.git_integration import GitError
 from ..middleware.rate_limit import estimate_prompt_cost
+from ..utils.answer_file import answer_file_markup
 from ..utils.claude_run import run_claude_for_user
 from ..utils.html_format import escape_html, split_telegram_html, tg_len
-from ..utils.session_control import remember_run_session, terminate_user_session
+from ..utils.image_extractor import (
+    ImageAttachment,
+    collect_response_images,
+    send_response_images,
+)
+from ..utils.navigation import directory_button, find_directory_name, listing_pages
+from ..utils.session_control import (
+    export_keyboard,
+    remember_run_session,
+    session_button_key,
+    short_session_id,
+    terminate_user_session,
+)
 from ..utils.upload_limits import format_file_size
 
 # session_export is imported lazily inside the export callback to keep the
@@ -42,6 +64,41 @@ def _first_chunk(text: str, notice: str = "\n\n<i>(Response truncated)</i>") -> 
     if len(chunks) <= 1:
         return text
     return chunks[0] + notice
+
+
+def _unchanged_card(error: Exception) -> bool:
+    return (
+        isinstance(error, BadRequest)
+        and "message is not modified" in str(error).lower()
+    )
+
+
+async def _edit_listing(
+    query: CallbackQuery, pages: Iterable[tuple[str, InlineKeyboardMarkup | None]]
+) -> None:
+    for index, (text, markup) in enumerate(pages):
+        if index == 0:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        elif isinstance(query.message, Message):
+            await query.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def _send_callback_images(
+    query: CallbackQuery, images: list[ImageAttachment]
+) -> None:
+    if isinstance(query.message, Message):
+        await send_response_images(query.message, images, query.message.message_id)
+
+
+def _callback_run_error(response: AgentResponse) -> str:
+    from .message import _format_error_message
+
+    text = _format_error_message(response.error_type or "Agent returned an error.")
+    if response.content:
+        text += "\n\n<b>Partial response</b>\n" + escape_html(
+            redact_secrets(response.content)
+        )
+    return _first_chunk(text)
 
 
 def _is_within_root(path: Path, root: Path) -> bool:
@@ -115,6 +172,7 @@ async def handle_callback_query(
         # Route to appropriate handler
         handlers = {
             "cd": handle_cd_callback,
+            "cdh": handle_cd_callback,
             "action": handle_action_callback,
             "confirm": handle_confirm_callback,
             "quick": handle_quick_action_callback,
@@ -148,6 +206,8 @@ async def handle_callback_query(
             )
 
     except Exception as e:
+        if _unchanged_card(e):
+            return
         logger.error(
             "Error handling callback query",
             error=str(e),
@@ -190,6 +250,8 @@ async def handle_cd_callback(
     query, project_name: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     """Handle directory change from inline keyboard."""
+    if context.user_data is None:
+        return
     user_id = query.from_user.id
     settings: Settings = context.bot_data["settings"]
     security_validator: SecurityValidator = context.bot_data.get("security_validator")
@@ -202,6 +264,15 @@ async def handle_cd_callback(
         )
         project_root = _get_thread_project_root(settings, context)
         directory_root = project_root or settings.approved_directory
+        if isinstance(query.data, str) and query.data.startswith("cdh:"):
+            listing_root = current_dir if project_root else directory_root
+            found = await asyncio.to_thread(
+                find_directory_name, listing_root, project_name
+            )
+            if found is None:
+                await query.edit_message_text("Directory no longer available.")
+                return
+            project_name = found
 
         # Handle special paths
         if project_name == "/":
@@ -276,29 +347,28 @@ async def handle_cd_callback(
             )
             return
 
-        # Update directory and resume session for that directory when available
-        context.user_data["current_directory"] = new_path
-
         resumed_session_info = ""
+        session_id = None
         if claude_integration:
             existing_session = await claude_integration.find_resumable_session(
                 user_id, new_path
             )
             if existing_session:
-                context.user_data["claude_session_id"] = existing_session.session_id
+                session_id = existing_session.session_id
                 resumed_session_info = (
                     f"\n🔄 Resumed session <code>{escape_html(existing_session.session_id[:8])}...</code> "
                     f"({existing_session.message_count} messages)"
                 )
             else:
-                context.user_data["claude_session_id"] = None
                 resumed_session_info = (
                     "\n🆕 No existing session. Send a message to start a new one."
                 )
         else:
-            context.user_data["claude_session_id"] = None
             resumed_session_info = "\n🆕 Send a message to start a new session."
 
+        context.user_data.update(
+            current_directory=new_path, claude_session_id=session_id
+        )
         # Send confirmation with new directory info
         # The directory is already switched above, so a display failure must
         # not turn into an error reply — fall back to the absolute path, as
@@ -367,6 +437,10 @@ async def handle_action_callback(
     query, action_type: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     """Handle general action callbacks."""
+    action_type, _, expected = action_type.partition(":")
+    if action_type in ("end_session", "export"):
+        if not await _matches_session_card(query, context, expected):
+            return
     handler = ACTION_HANDLERS.get(action_type)
     if handler:
         await handler(query, context)
@@ -400,6 +474,18 @@ async def handle_confirm_callback(
 
 
 # Action handlers
+
+
+async def _matches_session_card(
+    query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, expected: str
+) -> bool:
+    current = (context.user_data or {}).get("claude_session_id")
+    if current and expected == session_button_key(current):
+        return True
+    await query.edit_message_text(
+        "This session card has expired. Use /status or /export."
+    )
+    return False
 
 
 async def _handle_help_action(query, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -484,7 +570,12 @@ async def _handle_show_projects_action(
 
     try:
         if settings.enable_project_threads:
-            registry = context.bot_data.get("project_registry")
+            manager = context.bot_data.get("project_threads_manager")
+            registry = (
+                manager.registry
+                if manager
+                else context.bot_data.get("project_registry")
+            )
             if not registry:
                 await query.edit_message_text(
                     "❌ <b>Project registry is not initialized.</b>",
@@ -510,9 +601,14 @@ async def _handle_show_projects_action(
                 ]
             )
 
-            await query.edit_message_text(
-                f"📁 <b>Configured Projects</b>\n\n{project_list}",
-                parse_mode="HTML",
+            await _edit_listing(
+                query,
+                (
+                    (page, None)
+                    for page in split_telegram_html(
+                        f"📁 <b>Configured Projects</b>\n\n{project_list}"
+                    )
+                ),
             )
             return
 
@@ -536,51 +632,28 @@ async def _handle_show_projects_action(
             )
             return
 
-        # Create project buttons. Telegram caps callback_data at 64 UTF-8
-        # bytes; a multibyte name that overflows would break the whole
-        # keyboard, so omit its button (the name still shows in the text
-        # list and stays reachable via /cd).
-        keyboard = []
-        for i in range(0, len(projects), 2):
-            row = []
-            for j in range(2):
-                if i + j < len(projects):
-                    project = projects[i + j]
-                    if len(f"cd:{project}".encode("utf-8")) > 64:
-                        continue
-                    row.append(
-                        InlineKeyboardButton(
-                            f"📁 {project}", callback_data=f"cd:{project}"
-                        )
-                    )
-            if row:
-                keyboard.append(row)
-
-        # Add navigation buttons
-        keyboard.append(
-            [
-                InlineKeyboardButton("🏠 Root", callback_data="cd:/"),
-                InlineKeyboardButton(
-                    "🔄 Refresh", callback_data="action:show_projects"
-                ),
-            ]
-        )
-
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        project_list = "\n".join(
-            [f"• <code>{escape_html(project)}/</code>" for project in projects]
-        )
-
-        await query.edit_message_text(
-            f"📁 <b>Available Projects</b>\n\n"
-            f"{project_list}\n\n"
-            f"Click a project to navigate to it:",
-            parse_mode="HTML",
-            reply_markup=reply_markup,
+        rows = [
+            (
+                f"• <code>{escape_html(project)}/</code>",
+                directory_button(project, f"📁 {project}"),
+            )
+            for project in projects
+        ]
+        controls = [
+            InlineKeyboardButton("🏠 Root", callback_data="cd:/"),
+            InlineKeyboardButton("🔄 Refresh", callback_data="action:show_projects"),
+        ]
+        await _edit_listing(
+            query,
+            listing_pages(
+                "📁 <b>Available Projects</b>", rows, columns=2, controls=controls
+            ),
         )
 
     except Exception as e:
         # Details (absolute host paths in an OSError) go to the log only.
+        if _unchanged_card(e):
+            return
         logger.error("Error in show projects action", error=str(e))
         await query.edit_message_text(
             "❌ Error loading projects. The details have been logged."
@@ -724,6 +797,9 @@ async def _handle_continue_action(query, context: ContextTypes.DEFAULT_TYPE) -> 
         # Check if there's an existing session in user context
         claude_session_id = context.user_data.get("claude_session_id")
         continue_prompt = "Please continue where we left off"
+        images, on_stream = collect_response_images(
+            settings.file_tool_boundary(current_dir)
+        )
 
         if claude_session_id:
             # Continue with the existing session.
@@ -741,6 +817,7 @@ async def _handle_continue_action(query, context: ContextTypes.DEFAULT_TYPE) -> 
                     working_directory=current_dir,
                     user_id=user_id,
                     session_id=claude_session_id,
+                    on_stream=on_stream,
                 )
 
         else:
@@ -756,6 +833,7 @@ async def _handle_continue_action(query, context: ContextTypes.DEFAULT_TYPE) -> 
                     user_id=user_id,
                     working_directory=current_dir,
                     prompt=None,  # No prompt = use --continue
+                    on_stream=on_stream,
                 )
 
         # Shared runner: holds the budget and persists the interaction, which
@@ -777,6 +855,12 @@ async def _handle_continue_action(query, context: ContextTypes.DEFAULT_TYPE) -> 
         if claude_response:
             # Update session ID in context
             context.user_data["claude_session_id"] = claude_response.session_id
+            if claude_response.is_error:
+                await query.edit_message_text(
+                    _callback_run_error(claude_response), parse_mode="HTML"
+                )
+                await _send_callback_images(query, images)
+                return
 
             # Send Claude's response. ``query.message`` may be ``None``/
             # ``InaccessibleMessage`` for buttons older than 48h, so fall back
@@ -788,11 +872,21 @@ async def _handle_continue_action(query, context: ContextTypes.DEFAULT_TYPE) -> 
                 f"{'...' if len(content) > 500 else ''}"
             )
             if isinstance(query.message, Message):
-                await query.message.reply_text(continued_text, parse_mode="HTML")
+                markup = answer_file_markup(
+                    context,
+                    query.message.chat_id,
+                    query.message.message_thread_id,
+                    content,
+                    min_chars=501,
+                )
+                await query.message.reply_text(
+                    continued_text, parse_mode="HTML", reply_markup=markup
+                )
             else:
                 await context.bot.send_message(
                     query.from_user.id, continued_text, parse_mode="HTML"
                 )
+            await _send_callback_images(query, images)
         else:
             # No session found to continue
             await query.edit_message_text(
@@ -870,13 +964,14 @@ async def _handle_status_action(query, context: ContextTypes.DEFAULT_TYPE) -> No
         "📊 <b>Session Status</b>",
         "",
         f"📂 Directory: <code>{escape_html(str(relative_path))}/</code>",
-        f"🤖 Claude Session: {'✅ Active' if claude_session_id else '❌ None'}",
+        f"🤖 {session_provider(claude_session_id or '').title()} Session: "
+        f"{'✅ Active' if claude_session_id else '❌ None'}",
         usage_info.rstrip(),
     ]
 
     if claude_session_id:
         status_lines.append(
-            f"🆔 Session ID: <code>{escape_html(claude_session_id[:8])}...</code>"
+            f"🆔 Session ID: <code>{escape_html(short_session_id(claude_session_id))}...</code>"
         )
 
     # Add action buttons
@@ -886,7 +981,8 @@ async def _handle_status_action(query, context: ContextTypes.DEFAULT_TYPE) -> No
             [
                 InlineKeyboardButton("🔄 Continue", callback_data="action:continue"),
                 InlineKeyboardButton(
-                    "🛑 End Session", callback_data="action:end_session"
+                    "🛑 End Session",
+                    callback_data=f"action:end_session:{session_button_key(claude_session_id)}",
                 ),
             ]
         )
@@ -956,17 +1052,7 @@ async def _handle_ls_action(query, context: ContextTypes.DEFAULT_TYPE) -> None:
         items = await asyncio.to_thread(_walk_directory)
         relative_path = _relative_to_root(current_dir, settings, context)
 
-        if not items:
-            message = f"📂 <code>{escape_html(str(relative_path))}/</code>\n\n<i>(empty directory)</i>"
-        else:
-            message = f"📂 <code>{escape_html(str(relative_path))}/</code>\n\n"
-            max_items = 30  # Limit for inline display
-            if len(items) > max_items:
-                shown_items = items[:max_items]
-                message += "\n".join(shown_items)
-                message += f"\n\n<i>... and {len(items) - max_items} more items</i>"
-            else:
-                message += "\n".join(items)
+        items = items or ["<i>(empty directory)</i>"]
 
         # Add buttons
         keyboard = []
@@ -994,12 +1080,21 @@ async def _handle_ls_action(query, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        await query.edit_message_text(
-            message, parse_mode="HTML", reply_markup=reply_markup
+        await _edit_listing(
+            query,
+            (
+                (page, reply_markup)
+                for page, _ in listing_pages(
+                    f"📂 <code>{escape_html(str(relative_path))}/</code>",
+                    [(item, None) for item in items],
+                )
+            ),
         )
 
     except Exception as e:
         # Details (absolute host paths in an OSError) go to the log only.
+        if _unchanged_card(e):
+            return
         logger.error("Error in ls action", error=str(e))
         await query.edit_message_text(
             "❌ Error listing directory. The details have been logged."
@@ -1104,24 +1199,12 @@ async def _handle_export_action(query, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    keyboard = [
-        [
-            InlineKeyboardButton("📝 Markdown", callback_data="export:markdown"),
-            InlineKeyboardButton("🌐 HTML", callback_data="export:html"),
-        ],
-        [
-            InlineKeyboardButton("📋 JSON", callback_data="export:json"),
-            InlineKeyboardButton("❌ Cancel", callback_data="export:cancel"),
-        ],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
     await query.edit_message_text(
         "📤 <b>Export Session</b>\n\n"
-        f"Ready to export session: <code>{escape_html(claude_session_id[:8])}...</code>\n\n"
+        f"Ready to export session: <code>{escape_html(short_session_id(claude_session_id))}...</code>\n\n"
         "<b>Choose export format:</b>",
         parse_mode="HTML",
-        reply_markup=reply_markup,
+        reply_markup=export_keyboard(claude_session_id),
     )
 
 
@@ -1184,6 +1267,10 @@ async def handle_quick_action_callback(
 
         # Run the action through Claude via the shared runner so the run holds
         # budget and lands in history like a typed message would.
+        images, on_stream = collect_response_images(
+            settings.file_tool_boundary(current_dir)
+        )
+
         async def _run():
             return await claude_integration.run_command(
                 prompt=action.prompt,
@@ -1191,6 +1278,7 @@ async def handle_quick_action_callback(
                 user_id=user_id,
                 session_id=session_id,
                 force_new=force_new,
+                on_stream=on_stream,
             )
 
         claude_response, budget_error = await run_claude_for_user(
@@ -1209,6 +1297,12 @@ async def handle_quick_action_callback(
 
         if claude_response is not None:
             remember_run_session(context, claude_response, force_new)
+            if claude_response.is_error:
+                await query.edit_message_text(
+                    _callback_run_error(claude_response), parse_mode="HTML"
+                )
+                await _send_callback_images(query, images)
+                return
 
             # Format and send the response. Truncate the composed message, not
             # just the body -- the header also counts against Telegram's limit.
@@ -1225,11 +1319,20 @@ async def handle_quick_action_callback(
                 f"{body}"
             )
             if isinstance(query.message, Message):
-                await query.message.reply_text(done_text, parse_mode="HTML")
+                markup = answer_file_markup(
+                    context,
+                    query.message.chat_id,
+                    query.message.message_thread_id,
+                    claude_response.content or "",
+                )
+                await query.message.reply_text(
+                    done_text, parse_mode="HTML", reply_markup=markup
+                )
             else:
                 await context.bot.send_message(
                     query.from_user.id, done_text, parse_mode="HTML"
                 )
+            await _send_callback_images(query, images)
         else:
             await query.edit_message_text(
                 f"❌ <b>Action Failed</b>\n\n"
@@ -1292,6 +1395,10 @@ async def handle_followup_callback(
             parse_mode="HTML",
         )
 
+        images, on_stream = collect_response_images(
+            settings.file_tool_boundary(current_dir)
+        )
+
         async def _run():
             return await claude_integration.run_command(
                 prompt=suggestion,
@@ -1299,6 +1406,7 @@ async def handle_followup_callback(
                 user_id=user_id,
                 session_id=session_id,
                 force_new=force_new,
+                on_stream=on_stream,
             )
 
         # Shared runner: a follow-up button is a full Claude run and must be
@@ -1319,6 +1427,12 @@ async def handle_followup_callback(
 
         if claude_response is not None:
             remember_run_session(context, claude_response, force_new)
+            if claude_response.is_error:
+                await query.edit_message_text(
+                    _callback_run_error(claude_response), parse_mode="HTML"
+                )
+                await _send_callback_images(query, images)
+                return
 
             # An empty body would be rejected by Telegram as an empty message.
             # Secrets in tool output are redacted as on every other path.
@@ -1327,11 +1441,20 @@ async def handle_followup_callback(
                 or "<i>(no output)</i>"
             )
             if isinstance(query.message, Message):
-                await query.message.reply_text(response_text, parse_mode="HTML")
+                markup = answer_file_markup(
+                    context,
+                    query.message.chat_id,
+                    query.message.message_thread_id,
+                    claude_response.content or "",
+                )
+                await query.message.reply_text(
+                    response_text, parse_mode="HTML", reply_markup=markup
+                )
             else:
                 await context.bot.send_message(
                     query.from_user.id, response_text, parse_mode="HTML"
                 )
+            await _send_callback_images(query, images)
         else:
             # No response at all: without this the user is left staring at
             # "Working on it..." forever.
@@ -1384,7 +1507,11 @@ async def handle_conversation_callback(
             parse_mode="HTML",
         )
 
-    elif action_type == "end":
+    elif action_type == "end" or action_type.startswith("end:"):
+        if not await _matches_session_card(
+            query, context, action_type.partition(":")[2]
+        ):
+            return
         # End the current session
         features = context.bot_data.get("features")
         conversation_enhancer = (
@@ -1503,16 +1630,10 @@ async def handle_git_callback(
             if not diff_output.strip():
                 diff_message = "📊 <b>Git Diff</b>\n\n<i>No changes to show.</i>"
             else:
-                # Clean up diff output for Telegram
-                # Remove emoji symbols that interfere with parsing
-                clean_diff = (
-                    diff_output.replace("➕", "+").replace("➖", "-").replace("📍", "@")
-                )
-
                 # Escape first, then truncate the composed message: escaping
                 # expands &, < and > to 4-5 chars each, so a budget measured on
                 # the raw diff can still overflow once escaped.
-                escaped_diff = escape_html(clean_diff)
+                escaped_diff = escape_html(diff_output)
                 diff_message = _first_chunk(
                     f"📊 <b>Git Diff</b>\n\n<pre><code>{escaped_diff}</code></pre>",
                     notice="\n\n<i>(output truncated)</i>",
@@ -1565,6 +1686,8 @@ async def handle_git_callback(
             )
 
     except Exception as e:
+        if _unchanged_card(e):
+            return
         logger.error(
             "Error in git callback",
             error=str(e),
@@ -1596,6 +1719,9 @@ async def handle_export_callback(
             "📤 <b>Export Cancelled</b>\n\n" "Session export has been cancelled.",
             parse_mode="HTML",
         )
+        return
+    export_format, _, expected = export_format.partition(":")
+    if not await _matches_session_card(query, context, expected):
         return
 
     session_exporter = features.get_session_export() if features else None
@@ -1655,6 +1781,12 @@ async def handle_export_callback(
             f"Size: {exported_session.size_bytes:,} bytes\n"
             f"Created: {exported_session.created_at.strftime('%Y-%m-%d %H:%M:%S')}"
         )
+        history_note = (
+            "The file contains the latest turns. Earlier history was omitted."
+            if exported_session.truncated
+            else "The file contains all retained turns."
+        )
+        caption += "\n" + history_note
         if isinstance(query.message, Message):
             await query.message.reply_document(
                 document=file_bytes,
@@ -1675,7 +1807,7 @@ async def handle_export_callback(
         await query.edit_message_text(
             f"✅ <b>Export Complete</b>\n\n"
             f"Your session has been exported as {escape_html(exported_session.filename)}.\n"
-            f"Check the file above for your complete conversation history.",
+            f"{history_note}",
             parse_mode="HTML",
         )
 

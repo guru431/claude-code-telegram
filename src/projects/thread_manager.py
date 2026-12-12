@@ -58,6 +58,41 @@ class ProjectThreadManager:
         self._sync_lock = asyncio.Lock()
         self._last_sync_api_call_at: Optional[float] = None
 
+    async def preview_topics(
+        self, chat_id: int, registry: ProjectRegistry
+    ) -> list[str]:
+        """Describe reconciliation using the saved mappings and current YAML."""
+        mappings = {
+            entry.project_slug: entry
+            for entry in await self.repository.list_by_chat(chat_id, active_only=False)
+        }
+        plan = []
+        for project in registry.projects:
+            current = mappings.pop(project.slug, None)
+            path = project.relative_path
+            if not project.enabled or not project.available:
+                reason = "disabled" if not project.enabled else "directory unavailable"
+                if current is not None:
+                    plan.append(f"Keep {current.topic_name} ({path}): {reason}")
+                continue
+            if current is None:
+                plan.append(f"Create {project.name} ({path}): no saved topic")
+                continue
+            actions = ["Verify" if current.is_active else "Reopen"]
+            if current.topic_name != project.name:
+                actions.append(f"rename to {project.name}")
+            plan.append(
+                f"{', '.join(actions)}: {current.topic_name} ({path}), "
+                f"topic {current.message_thread_id}"
+            )
+        plan.extend(
+            f"Close {entry.topic_name} (topic {entry.message_thread_id}): "
+            "project removed from the registry"
+            for entry in mappings.values()
+            if entry.is_active
+        )
+        return plan
+
     async def sync_topics(
         self, bot: Bot, chat_id: int, *, probe_usable: bool = True
     ) -> TopicSyncResult:
@@ -76,8 +111,9 @@ class ProjectThreadManager:
         async with self._sync_lock:
             result = TopicSyncResult()
 
-            enabled = self.registry.list_enabled()
-            active_slugs = [project.slug for project in enabled]
+            registry = self.registry
+            enabled = registry.list_enabled()
+            registered_slugs = [project.slug for project in registry.projects]
 
             for project in enabled:
                 try:
@@ -127,7 +163,7 @@ class ProjectThreadManager:
 
             stale_mappings = await self.repository.list_stale_active_mappings(
                 chat_id=chat_id,
-                active_project_slugs=active_slugs,
+                active_project_slugs=registered_slugs,
             )
             for stale in stale_mappings:
                 # Per-item isolation like the project loop above: one failing
@@ -155,51 +191,27 @@ class ProjectThreadManager:
     ) -> None:
         """Close a stale topic, then deactivate its mapping.
 
-        The mapping is deactivated ONLY once Telegram confirmed the topic is
-        gone (or was already gone). Deactivating it after a failed close would
-        retire the row for good — ``list_stale_active_mappings`` only returns
-        active rows — so a transient Telegram error would leave the orphaned
-        topic live forever, with nothing left to retry it. Leaving the mapping
-        active makes the next sync run pick it up again.
+        Closing preserves the conversation and lets a re-registered project
+        reopen the same topic. Keep the mapping active after transient errors
+        so the next reconciliation can retry.
         """
         topic_closed = True
         try:
             await self._call_sync_api(
-                lambda: bot.delete_forum_topic(
+                lambda: bot.close_forum_topic(
                     chat_id=stale.chat_id,
                     message_thread_id=stale.message_thread_id,
                 ),
             )
         except TelegramError as e:
-            # Topic already deleted out of band: deletion succeeded in effect.
-            # Do not misread it as "topics disabled".
             if self._is_topic_unusable_error(e):
                 topic_closed = False
             elif self._is_private_topics_unavailable_error(e):
                 raise PrivateTopicsUnavailableError(
                     "Private chat topics are not enabled for this bot chat."
                 ) from e
-            else:
-                # Fall back to closing if delete is not supported
-                try:
-                    await self._call_sync_api(
-                        lambda: bot.close_forum_topic(
-                            chat_id=stale.chat_id,
-                            message_thread_id=stale.message_thread_id,
-                        ),
-                    )
-                except TelegramError as close_error:
-                    result.failed += 1
-                    logger.warning(
-                        "Could not delete/close stale topic; "
-                        "mapping stays active for the next sync to retry",
-                        chat_id=stale.chat_id,
-                        message_thread_id=stale.message_thread_id,
-                        project_slug=stale.project_slug,
-                        error=str(close_error),
-                        delete_error=str(e),
-                    )
-                    return
+            elif "not_modified" not in str(e).lower():
+                raise
 
         if topic_closed:
             result.closed += 1
@@ -443,7 +455,7 @@ class ProjectThreadManager:
             return None
 
         project = self.registry.get_by_slug(mapping.project_slug)
-        if not project or not project.enabled:
+        if not project or not project.enabled or not project.available:
             return None
 
         return project
@@ -508,6 +520,8 @@ class ProjectThreadManager:
             )
             return "renamed"
         except TelegramError as e:
+            if "not_modified" in str(e).lower():
+                return "renamed"
             if self._is_topic_unusable_error(e):
                 return "unusable"
             logger.warning(

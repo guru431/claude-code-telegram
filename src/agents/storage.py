@@ -1,5 +1,6 @@
 """Provider isolation and durable project preferences."""
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -63,6 +64,8 @@ class ProviderSessionStorage(SessionStorage):
 class AgentState:
     def __init__(self, db: DatabaseManager):
         self.db = db
+        self._usage_lock = asyncio.Lock()
+        self._pending_usage: dict[tuple[str, Optional[int], str], Dict[str, int]] = {}
 
     async def get_provider(self, user_id: int, directory: Path, default: str) -> str:
         async with self.db.get_connection() as conn:
@@ -85,6 +88,8 @@ class AgentState:
             await conn.commit()
 
     async def get_thread_tokens(self, session_id: str) -> Dict[str, int]:
+        async with self._usage_lock:
+            await self._flush_usage(session_id=session_id)
         async with self.db.get_connection() as conn:
             cursor = await conn.execute(
                 "SELECT input_tokens, cached_tokens, output_tokens "
@@ -100,6 +105,26 @@ class AgentState:
 
     async def save_thread_tokens(
         self, session_id: str, usage: Dict[str, int], user_id: Optional[int] = None
+    ) -> None:
+        day = datetime.now(UTC).date().isoformat()
+        async with self._usage_lock:
+            self._pending_usage[session_id, user_id, day] = dict(usage)
+            await self._flush_usage(session_id=session_id)
+
+    async def _flush_usage(
+        self, *, session_id: Optional[str] = None, user_id: Optional[int] = None
+    ) -> None:
+        for key, usage in list(self._pending_usage.items()):
+            thread, owner, day = key
+            if (session_id and thread != session_id) or (
+                user_id is not None and owner != user_id
+            ):
+                continue
+            await self._persist_thread_tokens(thread, usage, owner, day)
+            self._pending_usage.pop(key)
+
+    async def _persist_thread_tokens(
+        self, session_id: str, usage: Dict[str, int], user_id: Optional[int], day: str
     ) -> None:
         async with self.db.get_connection() as conn:
             await conn.execute("BEGIN IMMEDIATE")
@@ -134,12 +159,14 @@ class AgentState:
                     "INSERT INTO agent_daily_usage (user_id, date, tokens) "
                     "VALUES (?, ?, ?) ON CONFLICT(user_id, date) DO UPDATE SET "
                     "tokens = tokens + excluded.tokens",
-                    (user_id, datetime.now(UTC).date().isoformat(), delta),
+                    (user_id, day, delta),
                 )
             await conn.commit()
 
     async def daily_codex_tokens(self, user_id: int) -> int:
         day = datetime.now(UTC).date().isoformat()
+        async with self._usage_lock:
+            await self._flush_usage(user_id=user_id)
         async with self.db.get_connection() as conn:
             cursor = await conn.execute(
                 "SELECT tokens FROM agent_daily_usage WHERE user_id = ? AND date = ?",

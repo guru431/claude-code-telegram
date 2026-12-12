@@ -40,7 +40,7 @@ class FeatureFlags:
     @property
     def webhook_enabled(self) -> bool:
         """Check if webhook mode is enabled."""
-        return self.settings.webhook_url is not None
+        return bool(self.settings.webhook_url)
 
     @property
     def development_features_enabled(self) -> bool:

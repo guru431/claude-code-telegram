@@ -43,13 +43,13 @@ ANTHROPIC_API_KEY=sk-ant-api03-...    # your key
 
 Choose your preferred installation method:
 
-#### Option A: Install from a release tag (Recommended)
+#### Option A: Install a release
 
 ```bash
-# Using uv (recommended — installs in an isolated environment)
+# Using uv, in an isolated tool environment
 uv tool install git+https://github.com/guru431/claude-code-telegram@v1.5.0
 
-# Or using pip
+# Or using pip, in your activated Python environment
 pip install git+https://github.com/guru431/claude-code-telegram@v1.5.0
 ```
 
@@ -63,14 +63,15 @@ cd claude-code-telegram
 make dev
 ```
 
-> **Important:** Always install from a [tagged release](https://github.com/guru431/claude-code-telegram/releases), not `main`, for stability.
+The release tags contain different feature sets. The commands above install
+`v1.5.0`, which provides the Claude backend. The Codex instructions in the
+current documentation apply to a checkout or to a release that includes Codex.
 
 ### 4. Configure Environment
 
-```bash
-cp .env.example .env
-nano .env
-```
+For a source checkout, copy `.env.example` to `.env` in the checkout.
+For pip or uv, create `.env` in the directory where you will run
+`claude-telegram-bot` and add the settings below.
 
 **Required Configuration:**
 
@@ -88,6 +89,14 @@ ALLOWED_USERS=123456789  # Your Telegram user ID
 3. Add this number to your `ALLOWED_USERS` setting
 
 ### 6. Run the Bot
+
+From the configuration directory for a pip or uv installation:
+
+```bash
+claude-telegram-bot --debug
+```
+
+From a source checkout:
 
 ```bash
 make run-debug    # Recommended for first run
@@ -124,24 +133,35 @@ API_SERVER_PORT=8080
 2. Add to your `.env`:
    ```bash
    GITHUB_WEBHOOK_SECRET=your-generated-secret
+   GITHUB_WEBHOOK_EVENTS=pull_request,issues,push
    NOTIFICATION_CHAT_IDS=123456789  # Your Telegram chat ID for notifications
    ```
 
-3. In your GitHub repository, go to **Settings > Webhooks > Add webhook**:
-   - **Payload URL**: `https://your-server:8080/webhooks/github`
+3. Configure an HTTPS reverse proxy with a publicly trusted certificate. Forward
+   `/webhooks/github` to the webhook listener on `http://127.0.0.1:8080`.
+   In your GitHub repository, open **Settings > Webhooks > Add webhook**.
+   - **Payload URL**: `https://your-server.example/webhooks/github`
    - **Content type**: `application/json`
    - **Secret**: The secret you generated
    - **Events**: Choose which events to receive (push, pull_request, issues, etc.)
 
-4. Test with curl:
+4. GitHub sends a `ping` when you configure the webhook. A valid ping returns
+   HTTP 200 with `status: ignored`. Test an allowed `push` from the host:
    ```bash
+   body='{"ref":"refs/heads/main","repository":{"full_name":"example/demo"},"commits":[{"message":"Update setup guide"}]}'
+   delivery=$(python -c 'from uuid import uuid4; print(uuid4())')
+   signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$GITHUB_WEBHOOK_SECRET" | awk '{print $NF}')
    curl -X POST http://localhost:8080/webhooks/github \
      -H "Content-Type: application/json" \
-     -H "X-GitHub-Event: ping" \
-     -H "X-GitHub-Delivery: test-123" \
-     -H "X-Hub-Signature-256: sha256=$(echo -n '{"zen":"test"}' | openssl dgst -sha256 -hmac 'your-secret' | awk '{print $2}')" \
-     -d '{"zen":"test"}'
+     -H "X-GitHub-Event: push" \
+     -H "X-GitHub-Delivery: $delivery" \
+     -H "X-Hub-Signature-256: sha256=$signature" \
+     --data-binary "$body"
    ```
+   Set the shell's `GITHUB_WEBHOOK_SECRET` to the same value as the bot before
+   running the test. HTTP 200 with `status: accepted` and an `event_id` means the
+   bot queued the delivery. Confirm agent execution in the bot log and the
+   summary in a configured notification chat.
 
 #### Generic Webhook Setup
 
@@ -170,7 +190,19 @@ ENABLE_SCHEDULER=true
 NOTIFICATION_CHAT_IDS=123456789  # Where to deliver results
 ```
 
-Jobs are managed programmatically and persist in the SQLite database.
+An administrator can run these commands in agentic mode:
+
+```text
+/schedule add 0 9 * * mon-fri Summarize the project changes
+/schedule list
+/schedule remove <job_id>
+```
+
+The five cron fields are minute, hour, day of month, month, and day of week.
+Use weekday names such as `mon-fri`. The schedule follows the bot host's local
+time zone. Jobs created in Telegram send results to the chat where they were
+created. Programmatically created jobs use their explicit recipients when
+provided, or `NOTIFICATION_CHAT_IDS` by default.
 
 ### Voice Message Transcription
 
@@ -178,7 +210,13 @@ Enable voice message support with automatic transcription:
 
 ```bash
 ENABLE_VOICE_MESSAGES=true
+# Optional review before sending the transcription to the agent
+VOICE_REVIEW_TRANSCRIPTION=true
 ```
+
+With review enabled, select Send, Edit, or Cancel after transcription. You can
+also reply with the corrected text. Cancelled or expired reviews end before
+the agent starts.
 
 Choose your transcription provider:
 
@@ -194,9 +232,11 @@ VOICE_PROVIDER=openai
 OPENAI_API_KEY=your-openai-api-key
 ```
 
-If you installed via pip/uv, make sure voice extras are installed:
+Install the `voice` extra in the same environment as the bot:
 ```bash
-pip install "claude-code-telegram[voice]"
+uv tool install 'claude-code-telegram[voice] @ git+https://github.com/guru431/claude-code-telegram@v1.5.0'
+pip install 'claude-code-telegram[voice] @ git+https://github.com/guru431/claude-code-telegram@v1.5.0'
+poetry install --extras voice
 ```
 
 Optionally override the transcription model with `VOICE_TRANSCRIPTION_MODEL` (defaults to `voxtral-mini-latest` for Mistral, `whisper-1` for OpenAI).

@@ -16,7 +16,7 @@ from uuid import uuid4
 import structlog
 
 from .. import __version__
-from ..claude.exceptions import ClaudeProcessError
+from ..claude.exceptions import ClaudeProcessError, ClaudeSessionUnavailable
 from ..claude.facade import ClaudeIntegration
 from ..config.settings import Settings
 from ..security.secret_patterns import redact_secrets
@@ -364,9 +364,11 @@ class CodexManager:
         totals: Dict[str, int] = {}
         text_by_item: Dict[str, str] = {}
         final_text: Dict[str, str] = {}
+        phases: Dict[str, Optional[str]] = {}
         tools: List[Dict[str, Any]] = []
         status = "failed"
         error_type: Optional[str] = None
+        outcome_text = ""
         model = self.config.codex_model
         stop_task: Optional[asyncio.Task[Any]] = None
         budget_warned = False
@@ -383,7 +385,7 @@ class CodexManager:
 
         async def run() -> None:
             nonlocal native_id, turn_id, totals, status, error_type, model, stop_task
-            nonlocal budget_warned, answer_completed
+            nonlocal budget_warned, answer_completed, outcome_text
             await rpc.start()
             effective = await rpc.request("config/read", {"includeLayers": False})
             config = effective.get("config", {})
@@ -497,7 +499,25 @@ class CodexManager:
                 thread_params["config"] = thread_config
             if native_id:
                 thread_params["threadId"] = native_id
-                result = await rpc.request("thread/resume", thread_params)
+                try:
+                    result = await rpc.request("thread/resume", thread_params)
+                except ClaudeProcessError as exc:
+                    detail = str(exc).casefold()
+                    if any(
+                        marker in detail
+                        for marker in (
+                            "no rollout found",
+                            "thread not found",
+                            "no such thread",
+                            "unknown thread",
+                            "thread does not exist",
+                            "session not found",
+                        )
+                    ):
+                        raise ClaudeSessionUnavailable(
+                            "This Codex session is unavailable. Use /new to start a new session."
+                        ) from exc
+                    raise
             else:
                 thread_params["ephemeral"] = ephemeral
                 result = await rpc.request("thread/start", thread_params)
@@ -548,6 +568,9 @@ class CodexManager:
                 if params.get("threadId") not in (None, native_id):
                     continue
                 if "id" in event:
+                    if interrupt_event is not None and interrupt_event.is_set():
+                        status = "interrupted"
+                        return
                     if method == "item/tool/call":
                         decision = await project_tools.call(
                             params.get("tool", ""), params.get("arguments", {})
@@ -572,12 +595,17 @@ class CodexManager:
                 elif method in {"item/started", "item/completed"}:
                     item = params.get("item", {})
                     kind = item.get("type")
-                    if method == "item/completed" and kind == "agentMessage":
-                        if item.get("phase") != "commentary":
-                            final_text[item["id"]] = item.get("text", "")
-                            if item.get("phase") in (None, "final_answer"):
+                    if kind == "agentMessage":
+                        item_id = item["id"]
+                        text_by_item.setdefault(item_id, "")
+                        phases[item_id] = item.get("phase") or phases.get(item_id)
+                        if method == "item/completed":
+                            final_text[item_id] = (
+                                item.get("text") or text_by_item[item_id]
+                            )
+                            if phases[item_id] in (None, "final_answer"):
                                 answer_completed = answer_completed or bool(
-                                    item.get("text", "").strip()
+                                    final_text[item_id].strip()
                                 )
                     if method == "item/started":
                         tool = self._tool(item)
@@ -671,10 +699,10 @@ class CodexManager:
                     turn = params.get("turn", {})
                     status = turn.get("status", "failed")
                     if status == "failed":
-                        error_type = "codex_turn_failed"
+                        error_type = error_type or "codex_turn_failed"
                         message = (turn.get("error") or {}).get("message", "")
                         if message:
-                            final_text["error"] = redact_secrets(message)
+                            outcome_text = redact_secrets(message)
                     break
 
         try:
@@ -692,34 +720,49 @@ class CodexManager:
                         ),
                         3,
                     )
-            error_type = "timeout"
-            final_text["timeout"] = (
-                "Codex timed out; the conversation can be continued.\n\n"
-                + "\n\n".join(
-                    text for key, text in text_by_item.items() if key not in final_text
+                error_type = "timeout"
+                outcome_text = "Codex timed out; the conversation can be continued."
+            else:
+                error_type = "initialization_timeout"
+                outcome_text = (
+                    "Codex timed out before the request started. Please retry."
                 )
-            )
         except ClaudeProcessError:
             if not turn_id:
                 raise
-            error_type = "codex_process_error"
-            final_text["error"] = (
-                "Codex stopped before completing the turn. The session was kept.\n\n"
-                + "\n\n".join(
-                    text for key, text in text_by_item.items() if key not in final_text
+            if interrupt_event is not None and interrupt_event.is_set():
+                status = "interrupted"
+            else:
+                error_type = "codex_process_error"
+                outcome_text = (
+                    "Codex stopped before completing the turn. The session was kept."
                 )
-            )
         finally:
             if stop_task is not None:
                 stop_task.cancel()
                 await asyncio.gather(stop_task, return_exceptions=True)
             try:
-                if native_id and totals:
+                await rpc.close()
+            except Exception:
+                logger.exception("Could not close the Codex RPC process")
+            # Stop can leave accepted notifications behind a tool call. Read
+            # accounting updates without dispatching any queued requests.
+            while not rpc.events.empty():
+                event = rpc.events.get_nowait()
+                params = event.get("params", {})
+                if event.get("method") == "thread/tokenUsage/updated" and params.get(
+                    "threadId"
+                ) in (None, native_id):
+                    totals = params.get("tokenUsage", {}).get("total") or totals
+            if native_id and totals:
+                try:
                     await self.state.save_thread_tokens(
                         CODEX_PREFIX + native_id, totals, user_id=run_user_id.get()
                     )
-            finally:
-                await rpc.close()
+                except Exception:
+                    logger.exception(
+                        "Could not persist Codex token usage", thread_id=native_id
+                    )
         usage = {
             key: max(0, int(totals.get(key, 0)) - baseline.get(key, 0))
             for key in _USAGE_KEYS
@@ -738,10 +781,27 @@ class CodexManager:
                 + usage["cachedInputTokens"] * (rates[1] or 0)
                 + usage["outputTokens"] * (rates[2] or 0)
             ) / 1_000_000
-        content = "\n\n".join(final_text.values() or text_by_item.values())
+        partial = status != "completed" or error_type is not None
+        fragments = [
+            final_text.get(key, delta)
+            for key, delta in text_by_item.items()
+            if partial or phases.get(key) != "commentary"
+        ]
+        if (
+            not partial
+            and not any(fragment.strip() for fragment in fragments)
+            and any(phase == "commentary" for phase in phases.values())
+        ):
+            error_type = "codex_no_final_answer"
+            outcome_text = "Codex completed the turn without a final answer."
+        content = "\n\n".join(filter(None, [outcome_text, *fragments]))
         return AgentResponse(
             content=content,
-            session_id=CODEX_PREFIX + native_id if native_id else "",
+            session_id=(
+                CODEX_PREFIX + native_id
+                if native_id and (turn_id or status == "interrupted")
+                else ""
+            ),
             cost=cost,
             duration_ms=int((asyncio.get_running_loop().time() - started) * 1000),
             num_turns=1,

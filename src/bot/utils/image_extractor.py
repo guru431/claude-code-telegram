@@ -5,12 +5,19 @@ validates each path via :func:`validate_image_path` and collects
 :class:`ImageAttachment` objects for later Telegram delivery.
 """
 
+import asyncio
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Callable, Optional
 
 import structlog
+from telegram import InputMediaPhoto, Message
+
+from ...agents.types import StreamUpdate
+from ...security.secret_patterns import redact_secrets
+from .html_format import tg_len, utf16_cut
 
 logger = structlog.get_logger()
 
@@ -58,6 +65,117 @@ class ImageAttachment:
     st_ino: Optional[int] = None
     size: Optional[int] = None
     approved_directory: Optional[Path] = None
+
+
+def collect_response_images(
+    boundary: Path,
+) -> tuple[list[ImageAttachment], Callable[[StreamUpdate], None]]:
+    images: list[ImageAttachment] = []
+
+    def collect(update: StreamUpdate) -> None:
+        for call in update.tool_calls or ():
+            name = call.get("name", "")
+            if name != "send_image_to_user" and not name.endswith(
+                "__send_image_to_user"
+            ):
+                continue
+            payload = call.get("input") or {}
+            path = payload.get("file_path")
+            if isinstance(path, str) and len(images) < MAX_IMAGES_PER_RESPONSE:
+                caption = payload.get("caption")
+                image = validate_image_path(
+                    path, boundary, caption if isinstance(caption, str) else ""
+                )
+                if image is not None:
+                    images.append(image)
+
+    return images, collect
+
+
+def _individual_caption(image: ImageAttachment) -> str | None:
+    reference = image.original_reference
+    if not reference or reference == str(image.path):
+        return None
+    caption = redact_secrets(reference)
+    if tg_len(caption) > 1024:
+        caption = caption[: utf16_cut(caption, 1023)] + "…"
+    return caption
+
+
+async def send_response_images(
+    message: Message | None,
+    images: list[ImageAttachment],
+    reply_to_message_id: int | None = None,
+    caption: str | None = None,
+    caption_parse_mode: str | None = None,
+) -> bool:
+    """Deliver each image with its caption. Return whether the reply rode along."""
+    if message is None:
+        return False
+    photos = [image for image in images if should_send_as_photo(image.path)]
+    files = [image for image in images if image not in photos]
+    photo_captions = [_individual_caption(image) for image in photos]
+    reply_index = None
+    if caption and tg_len(caption) <= 1024 and not files:
+        reply_index = next(
+            (index for index, value in enumerate(photo_captions) if not value), None
+        )
+
+    for image in files:
+        try:
+            with open_validated(image) as data:
+                individual = _individual_caption(image)
+                if should_send_as_animation(image.path):
+                    await message.reply_animation(
+                        animation=data,
+                        reply_to_message_id=reply_to_message_id,
+                        caption=individual,
+                    )
+                else:
+                    await message.reply_document(
+                        document=data,
+                        filename=image.path.name,
+                        reply_to_message_id=reply_to_message_id,
+                        caption=individual,
+                    )
+            await asyncio.sleep(0.5)
+        except Exception as exc:
+            logger.warning(
+                "Failed to send image attachment", path=str(image.path), error=str(exc)
+            )
+
+    if not photos:
+        return False
+    try:
+        with ExitStack() as stack:
+            media = [
+                InputMediaPhoto(
+                    media=stack.enter_context(open_validated(image)),
+                    caption=caption if index == reply_index else photo_captions[index],
+                    parse_mode=caption_parse_mode if index == reply_index else None,
+                )
+                for index, image in enumerate(photos[:MAX_IMAGES_PER_RESPONSE])
+            ]
+            if len(media) == 1:
+                single = media[0]
+                await message.reply_photo(
+                    photo=single.media,
+                    caption=single.caption,
+                    parse_mode=caption_parse_mode if reply_index == 0 else None,
+                    reply_to_message_id=reply_to_message_id,
+                )
+            else:
+                await message.chat.send_media_group(
+                    media=media, reply_to_message_id=reply_to_message_id
+                )
+        if len(photos) > MAX_IMAGES_PER_RESPONSE:
+            await message.reply_text(
+                f"Only the first {MAX_IMAGES_PER_RESPONSE} photos were sent."
+            )
+        return reply_index is not None and reply_index < len(media)
+    except Exception as exc:
+        logger.warning("Failed to send photos", error=str(exc))
+        return False
 
 
 def validate_image_path(

@@ -211,7 +211,11 @@ async def _run_photo(tmp_path, rate_limiter, run_command):
 
     image_handler = MagicMock()
     image_handler.process_image = AsyncMock(
-        return_value=SimpleNamespace(prompt="describe this image")
+        return_value=SimpleNamespace(
+            prompt="describe this image",
+            base64_data="YWJj",
+            metadata={"format": "jpeg"},
+        )
     )
     features = MagicMock()
     features.get_image_handler.return_value = image_handler

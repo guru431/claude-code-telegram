@@ -15,6 +15,8 @@ from typing import List, Optional
 
 import structlog
 
+from ..projects.registry import canonical_path_key
+
 logger = structlog.get_logger()
 
 # Claude Code encodes the working-directory path into a folder name by
@@ -58,6 +60,7 @@ def _claude_projects_dir() -> Path:
 # memory just to discard most of it. 4 MiB is comfortably above the largest
 # legitimate Claude session prompts we observe.
 _MAX_LINE_BYTES = 4 * 1024 * 1024
+_HEAD_SCAN_BYTES = 8 * 1024 * 1024
 
 
 # How much of a JSONL tail we scan for the most recent user message. The last
@@ -156,7 +159,7 @@ def _parse_session_head(jsonl_path: Path) -> Optional[dict]:
     user prompt (truncated to ~60 chars).
     """
     try:
-        result: Optional[dict] = None
+        result: dict = {}
         first_message = ""
         # Open in binary mode and read at most _MAX_LINE_BYTES per line so a
         # single oversize line can't be used to DoS the bot. ``readline(limit)``
@@ -164,20 +167,13 @@ def _parse_session_head(jsonl_path: Path) -> Optional[dict]:
         # the whole physical line (potentially multi-GB) into memory *before*
         # we could check its length.
         with open(jsonl_path, "rb") as fh:
-            while True:
-                raw = fh.readline(_MAX_LINE_BYTES + 1)
+            skipping_oversize = False
+            while remaining := _HEAD_SCAN_BYTES - fh.tell():
+                raw = fh.readline(min(remaining, _MAX_LINE_BYTES + 1))
                 if not raw:
                     break  # EOF
-                if len(raw) > _MAX_LINE_BYTES:
-                    # Oversize line: readline stopped at the cap mid-line (no
-                    # trailing newline). Skip this line and drain the remainder
-                    # in bounded chunks so we don't realloc the whole line, then
-                    # continue scanning subsequent lines.
-                    if not raw.endswith(b"\n"):
-                        while True:
-                            chunk = fh.readline(_MAX_LINE_BYTES + 1)
-                            if not chunk or chunk.endswith(b"\n"):
-                                break
+                if skipping_oversize or len(raw) > _MAX_LINE_BYTES:
+                    skipping_oversize = not raw.endswith(b"\n")
                     continue
                 try:
                     line = raw.decode("utf-8").strip()
@@ -189,17 +185,22 @@ def _parse_session_head(jsonl_path: Path) -> Optional[dict]:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if result is None:
-                    result = obj
+                if not isinstance(obj, dict):
+                    continue
+                if isinstance(obj.get("cwd"), str) and obj["cwd"]:
+                    result.setdefault("cwd", obj["cwd"])
+                    if isinstance(obj.get("timestamp"), str) and obj["timestamp"]:
+                        result.setdefault("timestamp", obj["timestamp"])
                 # Look for the first user message
                 if not first_message:
                     first_message = _extract_user_text(obj)[:_PREVIEW_CHARS]
                 # Stop after we have both metadata and first message
-                if result is not None and first_message:
+                if "cwd" in result and "timestamp" in result and first_message:
                     break
-        if result is not None:
+        if result or first_message:
             result["first_message"] = first_message
-        return result
+            return result
+        return None
     except Exception:
         return None
 
@@ -281,7 +282,7 @@ def find_local_sessions(working_directory: Path) -> List[LocalSession]:
     sessions: List[LocalSession] = []
     for entry in _entries_by_mtime(target_dir):
         session = _build_local_session(entry)
-        if session is not None:
+        if session is not None and _matches_directory(session, working_directory):
             sessions.append(session)
 
     logger.debug(
@@ -315,9 +316,20 @@ def find_latest_local_session(
         if exclude_ids and entry.stem in exclude_ids:
             continue
         session = _build_local_session(entry)
-        if session is not None:
+        if session is not None and _matches_directory(session, working_directory):
             return session
     return None
+
+
+def _matches_directory(session: LocalSession, working_directory: Path) -> bool:
+    if not session.cwd:
+        return False
+    try:
+        return canonical_path_key(Path(session.cwd).resolve()) == canonical_path_key(
+            working_directory.resolve()
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def _is_within(path: Path, root: Path) -> bool:

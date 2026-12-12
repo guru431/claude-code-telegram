@@ -3,10 +3,17 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from weakref import WeakKeyDictionary
 
-from .bus import Event
+from .bus import Event, EventBus
 
 MAX_WEBHOOK_ATTEMPTS = 3
+_webhook_inflight: WeakKeyDictionary[EventBus, set[str]] = WeakKeyDictionary()
+
+
+def webhook_inflight(bus: EventBus) -> set[str]:
+    """Deliveries currently queued or executing on this process's event bus."""
+    return _webhook_inflight.setdefault(bus, set())
 
 
 @dataclass
@@ -20,6 +27,7 @@ class WebhookEvent(Event):
     # Replay claims reserve an attempt before publishing, including crashes
     # that never reach the handler's failure checkpoint.
     attempt_recorded: bool = False
+    attempt_stamp: Optional[str] = None
     source: str = "webhook"
 
 

@@ -640,72 +640,74 @@ class DatabaseManager:
         this guard the lazy-open branch below would silently open a brand new
         connection and repopulate the pool after shutdown.
         """
+        self._check_open()
+
+        if self._pool_semaphore is None:
+            # Pool not yet initialised; emulate sequential behaviour by opening
+            # a transient connection. Should only happen during early startup.
+            async with self._pool_lock:
+                self._check_open()
+                transient_conn = await self._connect(
+                    detect_types=sqlite3.PARSE_DECLTYPES
+                )
+            try:
+                transient_conn.row_factory = aiosqlite.Row
+                await transient_conn.execute("PRAGMA foreign_keys = ON")
+                await transient_conn.execute("PRAGMA busy_timeout=5000")
+                yield transient_conn
+            finally:
+                await transient_conn.close()
+            return
+
+        semaphore = self._pool_semaphore
+        await semaphore.acquire()
+        conn: Optional[aiosqlite.Connection] = None
+        try:
+            async with self._pool_lock:
+                self._check_open()
+                if self._connection_pool:
+                    conn = self._connection_pool.pop()
+                else:
+                    conn = await self._connect(detect_types=sqlite3.PARSE_DECLTYPES)
+                    conn.row_factory = aiosqlite.Row
+                    await conn.execute("PRAGMA foreign_keys = ON")
+                    await conn.execute("PRAGMA busy_timeout=5000")
+
+            yield conn
+        finally:
+            if conn is None:
+                semaphore.release()
+            else:
+                # Cleanup owns the permit even if the borrower is cancelled
+                # again while waiting for queued SQLite work to finish.
+                await asyncio.shield(self._return_connection(conn, semaphore))
+
+    def _check_open(self) -> None:
         if self._closed:
             raise DatabaseConnectionError(
                 "Database manager is closed; no new connections can be acquired"
             )
 
-        if self._pool_semaphore is None:
-            # Pool not yet initialised; emulate sequential behaviour by opening
-            # a transient connection. Should only happen during early startup.
-            transient_conn = await self._connect(detect_types=sqlite3.PARSE_DECLTYPES)
-            transient_conn.row_factory = aiosqlite.Row
-            await transient_conn.execute("PRAGMA foreign_keys = ON")
-            await transient_conn.execute("PRAGMA busy_timeout=5000")
-            try:
-                yield transient_conn
-            finally:
-                # Roll back any half-finished write so it isn't implicitly
-                # committed/leaked on close (e.g. on cancellation or error).
-                if transient_conn.in_transaction:
-                    await transient_conn.rollback()
-                await transient_conn.close()
-            return
-
-        await self._pool_semaphore.acquire()
-        conn: Optional[aiosqlite.Connection] = None
+    async def _return_connection(
+        self, conn: aiosqlite.Connection, semaphore: asyncio.Semaphore
+    ) -> None:
+        returned = False
         try:
+            # in_transaction can still be false if a cancelled call left a
+            # write waiting in the worker queue. Queue the rollback behind it.
+            await conn.rollback()
             async with self._pool_lock:
-                if self._connection_pool:
-                    conn = self._connection_pool.pop()
-            if conn is None:
-                conn = await self._connect(detect_types=sqlite3.PARSE_DECLTYPES)
-                conn.row_factory = aiosqlite.Row
-                await conn.execute("PRAGMA foreign_keys = ON")
-                await conn.execute("PRAGMA busy_timeout=5000")
-
-            yield conn
+                if not self._closed:
+                    self._connection_pool.append(conn)
+                    returned = True
+        except Exception:
+            logger.exception("Could not reset pooled database connection")
         finally:
-            # Always release the semaphore permit, even if rolling back or
-            # closing the connection raises. Otherwise a failed await below
-            # would leak a permit and, after _pool_size leaks, acquire() would
-            # block forever.
             try:
-                released = False
-                if conn is not None:
-                    # Roll back any open write transaction before the connection
-                    # goes back to the pool. If a task was cancelled or raised
-                    # between execute() and commit(), an open transaction would
-                    # otherwise be inherited by the next borrower and either
-                    # implicitly committed or cause "database is locked".
-                    if conn.in_transaction:
-                        await conn.rollback()
-                    async with self._pool_lock:
-                        # A manager closed while this connection was on loan
-                        # must not take it back: close() already drained the
-                        # pool and is a no-op on a second call, so the handle
-                        # would stay open for the life of the process (and
-                        # hold the WAL lock on a file database).
-                        if (
-                            not self._closed
-                            and len(self._connection_pool) < self._pool_size
-                        ):
-                            self._connection_pool.append(conn)
-                            released = True
-                    if not released:
-                        await conn.close()
+                if not returned:
+                    await conn.close()
             finally:
-                self._pool_semaphore.release()
+                semaphore.release()
 
     async def close(self):
         """Close all pooled connections and mark the manager closed.

@@ -111,7 +111,7 @@ ALLOWED_USERS=123456789       # Telegram user ID (через запятую)
 make dev           # установить зависимости (включая dev)
 make run           # запуск бота
 make run-debug     # запуск с debug-логированием
-make test          # тесты с coverage
+make test          # быстрые тесты
 make lint          # black + isort + flake8 + mypy
 make format        # автоформатирование
 ```

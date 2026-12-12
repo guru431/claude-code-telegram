@@ -237,6 +237,87 @@ async def test_codex_failure_does_not_repeat_completed_messages(
     assert FakeRPC.instance.closed
 
 
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+async def test_codex_non_success_keeps_completed_and_streaming_text(
+    manager, monkeypatch, tmp_path, status
+):
+    monkeypatch.setattr(
+        FakeRPC,
+        "events_to_send",
+        [
+            event(
+                "item/completed",
+                item={"id": "one", "type": "agentMessage", "text": "first"},
+            ),
+            event("item/agentMessage/delta", itemId="two", delta="second"),
+            event(
+                "turn/completed",
+                turn={"status": status, "error": {"message": "reason"}},
+            ),
+        ],
+    )
+    result = await manager.execute_command("test", tmp_path)
+    assert result.content.endswith("first\n\nsecond")
+    assert result.is_error if status == "failed" else result.interrupted
+
+
+async def test_codex_commentary_does_not_replace_final_answer(
+    manager, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        FakeRPC,
+        "events_to_send",
+        [
+            event("item/agentMessage/delta", itemId="comment", delta="Looking now"),
+            event(
+                "item/completed",
+                item={
+                    "id": "comment",
+                    "type": "agentMessage",
+                    "phase": "commentary",
+                    "text": "Looking now",
+                },
+            ),
+            event("turn/completed", turn={"status": "completed"}),
+        ],
+    )
+    result = await manager.execute_command("test", tmp_path)
+    assert result.error_type == "codex_no_final_answer"
+    assert "Looking now" not in result.content
+
+
+async def test_stop_skips_pending_tool_and_counts_already_received_usage(
+    manager, monkeypatch, tmp_path
+):
+    stop = asyncio.Event()
+    edit = AsyncMock()
+    monkeypatch.setattr(ProjectTools, "call", edit)
+    tool_call = event("item/tool/call", tool="edit_file", arguments={})
+    tool_call["id"] = 1
+    monkeypatch.setattr(
+        FakeRPC,
+        "events_to_send",
+        [
+            event("item/agentMessage/delta", itemId="before", delta="Partial"),
+            tool_call,
+            event(
+                "thread/tokenUsage/updated", tokenUsage={"total": {"inputTokens": 23}}
+            ),
+        ],
+    )
+
+    async def stream(update):
+        if update.content == "Partial":
+            stop.set()
+
+    result = await manager.execute_command(
+        "test", tmp_path, stream_callback=stream, interrupt_event=stop
+    )
+    assert result.interrupted
+    assert result.token_usage["inputTokens"] == 23
+    edit.assert_not_awaited()
+
+
 def event(method, **params):
     return {"method": method, "params": params}
 

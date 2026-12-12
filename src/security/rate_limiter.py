@@ -182,7 +182,7 @@ class RateLimiter:
         )
 
     async def check_rate_limit(
-        self, user_id: int, cost: float = 0.0, tokens: int = 1
+        self, user_id: int, cost: Optional[float] = None, tokens: int = 1
     ) -> Tuple[bool, Optional[str]]:
         """Throttle a request: consume bucket tokens, verify budget headroom.
 
@@ -196,7 +196,6 @@ class RateLimiter:
         """
         async with self.locks[user_id]:
             await self._ensure_cost_hydrated(user_id)
-
             # Check request rate limit
             rate_allowed, rate_message = self._check_request_rate(user_id, tokens)
             if not rate_allowed:
@@ -208,15 +207,10 @@ class RateLimiter:
                 return False, rate_message
 
             # Check cost headroom without charging it.
-            cost_allowed, cost_message = self._check_cost_limit(user_id, cost)
-            if not cost_allowed:
-                logger.warning(
-                    "Cost limit exceeded",
-                    user_id=user_id,
-                    cost_projected=cost,
-                    current_usage=self.cost_tracker[user_id],
-                )
-                return False, cost_message
+            if cost is not None:
+                cost_allowed, cost_message = self._check_cost_limit(user_id, cost)
+                if not cost_allowed:
+                    return False, cost_message
 
             # Only the request token is actually consumed here.
             self._consume_request_tokens(user_id, tokens)
@@ -230,7 +224,7 @@ class RateLimiter:
             return True, None
 
     async def reserve_cost(
-        self, user_id: int, estimated_cost: float
+        self, user_id: int, estimated_cost: float, *, allow_partial: bool = False
     ) -> Tuple[Optional[str], Optional[str]]:
         """Place a budget hold for one real Claude run.
 
@@ -249,6 +243,13 @@ class RateLimiter:
             self._maybe_reset_cost_tracker(user_id)
             self._sweep_stale_reservations(user_id)
 
+            if allow_partial:
+                remaining = (
+                    self.config.daily_cost_limit_for(user_id)
+                    - self.cost_tracker[user_id]
+                )
+                if remaining > 0:
+                    amount = min(amount, remaining)
             allowed, message = self._check_cost_limit(user_id, amount)
             if not allowed:
                 logger.warning(
@@ -276,6 +277,9 @@ class RateLimiter:
                 estimated_cost=amount,
             )
             return reservation_id, None
+
+    def reserved_amount(self, reservation_id: str) -> float:
+        return self.reservations[reservation_id].amount
 
     async def settle_reservation(
         self, reservation_id: str, actual_cost: float = 0.0

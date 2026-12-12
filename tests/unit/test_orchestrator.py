@@ -162,7 +162,7 @@ def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
     # 5 message handlers (text, unknown-command passthrough, document, photo, voice)
     assert len(msg_handlers) == 5
     # Agent decisions bypass the queue alongside the existing Stop callback.
-    assert len(cb_handlers) == 4
+    assert len(cb_handlers) == 5
 
 
 async def test_agentic_bot_commands(agentic_settings, deps):
@@ -478,7 +478,7 @@ async def test_agentic_callbacks_scoped_to_cd_and_resume_patterns(
         if isinstance(call[0][0], CallbackQueryHandler)
     ]
 
-    assert len(cb_handlers) == 4
+    assert len(cb_handlers) == 5
     # Every handler is scoped to a specific prefix (no catch-all).
     assert all(h.pattern is not None for h in cb_handlers)
     assert any(h.pattern.match("cd:my_project") for h in cb_handlers)
@@ -725,8 +725,6 @@ async def test_agentic_voice_transcription_failure_surfaces_user_error(
     update.message.caption = None
     update.message.chat.send_action = AsyncMock()
     update.message.reply_text = AsyncMock()
-    # The except block replies fresh via effective_message (the progress
-    # message may already be deleted by the media handler).
     update.effective_message.reply_text = AsyncMock()
 
     progress_msg = AsyncMock()
@@ -743,10 +741,11 @@ async def test_agentic_voice_transcription_failure_surfaces_user_error(
 
     await orchestrator.agentic_voice(update, context)
 
-    update.effective_message.reply_text.assert_awaited_once()
-    error_text = update.effective_message.reply_text.call_args.args[0]
+    update.effective_message.reply_text.assert_not_awaited()
+    progress_msg.edit_text.assert_awaited_once()
+    error_text = progress_msg.edit_text.call_args.args[0]
     assert "Mistral transcription request failed" in error_text
-    assert update.effective_message.reply_text.call_args.kwargs["parse_mode"] == "HTML"
+    assert progress_msg.edit_text.call_args.kwargs["parse_mode"] == "HTML"
     claude_integration.run_command.assert_not_awaited()
 
 
@@ -1365,6 +1364,7 @@ def _storage_mock() -> MagicMock:
     storage = MagicMock()
     storage.sessions.get_user_sessions = AsyncMock(return_value=[])
     storage.sessions.get_session = AsyncMock(return_value=None)
+    storage.messages.get_session_previews = AsyncMock(return_value={})
     return storage
 
 
@@ -1374,6 +1374,7 @@ def _session_record(session_id: str, user_id: int, project_path) -> SimpleNamesp
         user_id=user_id,
         project_path=str(project_path),
         last_used=datetime.now(UTC),
+        is_active=True,
     )
 
 
@@ -1504,13 +1505,14 @@ async def test_sessions_shows_first_and_last_prompt(
 async def test_sessions_marks_the_session_that_will_resume(
     isolation_settings, deps, tmp_dir
 ):
-    """The marker follows the resolver, not the id cached in user_data."""
+    """The marker follows the resolver after the cached ID is archived."""
     orchestrator = MessageOrchestrator(isolation_settings, deps)
     storage = _storage_mock()
     storage.sessions.get_user_sessions.return_value = [
         _session_record("stale-one", 111, tmp_dir),
         _session_record("resumes-next", 111, tmp_dir),
     ]
+    storage.sessions.get_user_sessions.return_value[0].is_active = False
 
     claude = MagicMock()
     claude.find_resumable_session = AsyncMock(
@@ -1923,7 +1925,10 @@ async def test_media_run_persists_soft_error_run(agentic_settings, deps):
     limiter.settle_reservation.assert_awaited_once_with("rid-1", 0.5)
 
 
-async def test_timeout_keeps_the_session_for_the_next_message(agentic_settings, deps):
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_timeout_keeps_the_session_for_the_next_message(
+    agentic_settings, deps, fresh
+):
     """After a timeout the next message continues the same conversation.
 
     Dropping the session made a follow-up like "why didn't you answer?" start
@@ -1937,11 +1942,14 @@ async def test_timeout_keeps_the_session_for_the_next_message(agentic_settings, 
     )
     limiter = _reserving_limiter()
     context = _cost_context(agentic_settings, claude_integration, limiter)
-    context.user_data["claude_session_id"] = "stuck-1"
+    context.user_data.update(
+        claude_session_id=None if fresh else "stuck-1", force_new_session=fresh
+    )
 
     await orchestrator.agentic_text(_cost_update(), context)
 
     assert context.user_data["claude_session_id"] == "forked-2"
+    assert context.user_data["force_new_session"] is False
 
 
 async def test_timeout_without_reported_session_keeps_stored_one(

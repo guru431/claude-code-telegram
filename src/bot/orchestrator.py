@@ -32,7 +32,7 @@ from telegram import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
+    Message,
     Update,
 )
 from telegram.ext import (
@@ -53,31 +53,28 @@ from ..config.settings import Settings
 from ..projects import PrivateTopicsUnavailableError
 from ..security.secret_patterns import redact_secrets
 from .features.file_handler import FileTooLargeError
+from .features.image_handler import photo_group_messages, photo_prompt
+from .features.voice_handler import reviewed_voice_prompt
+from .handlers.command import command_tail
 from .middleware.rate_limit import estimate_message_cost
+from .utils.answer_file import add_answer_file, send_answer_file
 from .utils.claude_run import persist_interaction
 from .utils.draft_streamer import DraftStreamer, generate_draft_id
 from .utils.html_format import escape_html, html_to_plain_text
 from .utils.image_extractor import (
     MAX_IMAGES_PER_RESPONSE,
     ImageAttachment,
-    open_validated,
-    should_send_as_animation,
-    should_send_as_photo,
+    send_response_images,
     validate_image_path,
 )
+from .utils.navigation import directory_button, find_directory_name, listing_pages
+from .utils.session_control import remember_run_session, remember_run_timeout
 from .utils.upload_limits import exceeds_upload_limit
 
 if TYPE_CHECKING:
     from .utils.formatting import FormattedMessage
 
 logger = structlog.get_logger()
-
-_MEDIA_TYPE_MAP = {
-    "png": "image/png",
-    "jpeg": "image/jpeg",
-    "gif": "image/gif",
-    "webp": "image/webp",
-}
 
 # Tool name -> friendly emoji mapping for verbose output
 _TOOL_ICONS: Dict[str, str] = {
@@ -130,6 +127,14 @@ class _SessionEntry:
     preview: str = ""
     last_preview: str = ""
     is_local: bool = False
+    available: bool = True
+
+
+@dataclass
+class _PhotoGroup:
+    messages: dict[int, Message]
+    deadline: float
+    latest: float
 
 
 @dataclass
@@ -158,6 +163,8 @@ class MessageOrchestrator:
         self.settings = settings
         self.deps = deps
         self._known_commands: frozenset[str] = frozenset()
+        self._photo_groups: dict[tuple[int, int, int | None, str], _PhotoGroup] = {}
+        self._recent_photo_groups: dict[tuple[int, int, int | None, str], float] = {}
         self._active_requests: Dict[int, ActiveRequest] = {}
         # Per-user lock serializing in-flight requests so a second concurrent
         # request can't clobber the first's ActiveRequest (orphaning its
@@ -218,6 +225,16 @@ class MessageOrchestrator:
             for key, value in self.deps.items():
                 context.bot_data[key] = value
             context.bot_data["settings"] = self.settings
+            message = update.message
+            if (
+                handler.__name__ in {"agentic_photo", "handle_photo"}
+                and message
+                and message.from_user
+                and isinstance(message.media_group_id, str)
+                and not photo_group_messages.get()
+            ):
+                self._collect_photo_group(wrapped, update, context)
+                return
             if await self._consume_agent_reply(update):
                 return
             context.user_data.pop("_thread_context", None)
@@ -256,6 +273,58 @@ class MessageOrchestrator:
                     self._persist_thread_state(context)
 
         return wrapped
+
+    def _collect_photo_group(
+        self, handler: Callable, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        message = update.message
+        if message is None or message.from_user is None or not message.media_group_id:
+            return
+        key = (
+            message.from_user.id,
+            message.chat_id,
+            message.message_thread_id,
+            message.media_group_id,
+        )
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if self._recent_photo_groups.get(key, 0) > now:
+            return
+        group = self._photo_groups.get(key)
+        if group is not None:
+            if len(group.messages) < 10:
+                group.messages[message.message_id] = message
+                group.latest = now
+            return
+
+        group = _PhotoGroup({message.message_id: message}, now + 3.0, now)
+        self._photo_groups[key] = group
+
+        async def run_album() -> None:
+            try:
+                while delay := max(
+                    0.0, min(group.deadline, group.latest + 0.65) - loop.time()
+                ):
+                    await asyncio.sleep(delay)
+                self._recent_photo_groups[key] = loop.time() + 15.0
+                if len(self._recent_photo_groups) > 512:
+                    self._recent_photo_groups.pop(next(iter(self._recent_photo_groups)))
+                messages = tuple(
+                    group.messages[number] for number in sorted(group.messages)
+                )
+                token = photo_group_messages.set(messages)
+                try:
+                    processor = context.bot_data.get("update_processor")
+                    if processor is not None:
+                        await processor.process_update(update, handler(update, context))
+                    else:
+                        await handler(update, context)
+                finally:
+                    photo_group_messages.reset(token)
+            finally:
+                self._photo_groups.pop(key, None)
+
+        context.application.create_task(run_album(), update=update)
 
     async def _apply_thread_routing_context(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -410,6 +479,9 @@ class MessageOrchestrator:
                 self._agent_decision_callback, pattern=r"^agent_decision:"
             )
         )
+        app.add_handler(
+            CallbackQueryHandler(send_answer_file, pattern=r"^answer_file:")
+        )
         if self.settings.agentic_mode:
             self._register_agentic_handlers(app)
         else:
@@ -459,16 +531,13 @@ class MessageOrchestrator:
         )
 
         # Unknown slash commands -> Claude (passthrough in agentic mode).
-        # Registered commands are handled by CommandHandlers in group 0
-        # (higher priority). This catches any /command not matched there and
-        # forwards it to Claude, while skipping known commands to avoid
-        # double-firing.
+        # PTB takes the first match in group 0. Put the fallback after the
+        # CommandHandlers so their routing checks run only once.
         app.add_handler(
             MessageHandler(
                 filters.UpdateType.MESSAGE & filters.COMMAND,
                 self._inject_deps(self._handle_unknown_command),
             ),
-            group=10,
         )
 
         # File uploads -> Claude
@@ -510,7 +579,7 @@ class MessageOrchestrator:
         app.add_handler(
             CallbackQueryHandler(
                 self._inject_deps(self._agentic_callback),
-                pattern=r"^cd:",
+                pattern=r"^cdh?:",
             )
         )
 
@@ -699,6 +768,22 @@ class MessageOrchestrator:
         kind: str,
         params: Dict[str, Any],
     ) -> Dict[str, Any]:
+        if kind == "voice_review":
+            transcription = params["transcription"]
+            selection = await self._ask_agent_decision(
+                update,
+                context,
+                f"Voice transcription\n\n{transcription}",
+                ["Send", "Edit", "Cancel"],
+            )
+            if selection == "Edit":
+                selection = await self._ask_agent_decision(
+                    update, context, "Reply with the corrected transcription.", []
+                )
+                return {"text": selection}
+            if selection == "Send":
+                return {"text": transcription}
+            return {"text": None if selection == "Cancel" else selection}
         if kind == "approval":
             selected = await self._ask_agent_decision(
                 update,
@@ -708,12 +793,21 @@ class MessageOrchestrator:
             )
             return {"decision": "accept" if selected == "Approve" else "decline"}
         answers: Dict[str, Any] = {}
-        for question in params.get("questions", []):
-            choices = [option["label"] for option in (question.get("options") or [])]
+        questions = params.get("questions", [])
+        for number, question in enumerate(questions, 1):
+            options = question.get("options") or []
+            choices = [option["label"] for option in options]
+            prompt = f"Question {number}/{len(questions)}\n{question.get('question', 'Codex needs your input')}"
+            for index, option in enumerate(options, 1):
+                label = _truncate(option["label"], 90)
+                description = _truncate(option.get("description") or "", 160)
+                prompt += f"\n{index}. {label}" + (
+                    f" — {description}" if description else ""
+                )
             answer = await self._ask_agent_decision(
                 update,
                 context,
-                question.get("question", "Codex needs your input"),
+                prompt,
                 choices,
             )
             if answer is not None:
@@ -744,7 +838,8 @@ class MessageOrchestrator:
                 [
                     [
                         InlineKeyboardButton(
-                            choice[:60], callback_data=f"agent_decision:{token}:{i}"
+                            f"{i + 1}. {_truncate(redact_secrets(choice), 55)}",
+                            callback_data=f"agent_decision:{token}:{i}",
                         )
                     ]
                     for i, choice in enumerate(choices)
@@ -1020,10 +1115,21 @@ class MessageOrchestrator:
                 router = context.bot_data.get("claude_integration")
                 if isinstance(router, AgentRouter):
                     tokens = await router.state.daily_codex_tokens(user_id)
+                    limit = self.settings.codex_max_tokens_per_user_per_day
+                    reset = today + timedelta(days=1)
                     lines.append(
-                        f"\nCodex today: {tokens:,} tokens / "
-                        f"{self.settings.codex_max_tokens_per_user_per_day:,}."
+                        f"\nCodex today: {tokens:,} / {limit:,} tokens ({tokens / limit:.0%})."
                     )
+                    lines.append(
+                        f"Token quota resets {reset.isoformat()} at 00:00 UTC."
+                    )
+                    usage = await storage.messages.latest_codex_usage(user_id)
+                    if usage:
+                        lines.append(
+                            f"Last Codex run: {usage.get('inputTokens', 0):,} input "
+                            f"({usage.get('cachedInputTokens', 0):,} cached), "
+                            f"{usage.get('outputTokens', 0):,} output."
+                        )
                     if any(
                         rate is None
                         for rate in (
@@ -1376,12 +1482,16 @@ class MessageOrchestrator:
             if update_obj.tool_calls:
                 for tc in update_obj.tool_calls:
                     name = tc.get("name", "unknown")
-                    detail = self._summarize_tool_input(name, tc.get("input", {}))
+                    detail = (
+                        self._summarize_tool_input(name, tc.get("input", {}))
+                        if verbose_level >= 2
+                        else ""
+                    )
                     if verbose_level >= 1:
                         tool_log.append(
                             {"kind": "tool", "name": name, "detail": detail}
                         )
-                    if draft_streamer:
+                    if draft_streamer and verbose_level >= 1:
                         icon = _tool_icon(name)
                         line = (
                             f"{icon} {name}: {detail}" if detail else f"{icon} {name}"
@@ -1401,14 +1511,14 @@ class MessageOrchestrator:
                             tool_log.append(
                                 {"kind": "text", "detail": first_line[:120]}
                             )
-                        if draft_streamer:
+                        if draft_streamer and verbose_level >= 1:
                             await draft_streamer.append_tool(
                                 f"\U0001f4ac {first_line[:120]}"
                             )
 
             # Stream text to user via draft (prefer token deltas;
             # skip full assistant messages to avoid double-appending)
-            if draft_streamer and update_obj.content:
+            if draft_streamer and verbose_level >= 1 and update_obj.content:
                 if update_obj.type == "stream_delta":
                     # Redact secrets from live token deltas — the final message
                     # is redacted too, but the draft must not leak first.
@@ -1439,144 +1549,9 @@ class MessageOrchestrator:
         caption: Optional[str] = None,
         caption_parse_mode: Optional[str] = None,
     ) -> bool:
-        """Send extracted images as a media group (album) or documents.
-
-        If *caption* is provided and fits (≤1024 chars), it is attached to the
-        photo / first album item so text + images appear as one message.
-
-        Returns True if the caption was embedded in the photo message. This says
-        nothing about whether the images were delivered — they always are, in
-        every branch — so callers must not read a ``False`` return as "nothing
-        was sent, send them again". See ``_deliver_response``.
-        """
-        animations: List[ImageAttachment] = []
-        photos: List[ImageAttachment] = []
-        documents: List[ImageAttachment] = []
-        for img in images:
-            if should_send_as_animation(img.path):
-                # GIFs must go through reply_animation() — reply_photo flattens
-                # them into a static frame.
-                animations.append(img)
-            elif should_send_as_photo(img.path):
-                photos.append(img)
-            else:
-                documents.append(img)
-
-        # Telegram caption limit. Only embed the response-text caption in a
-        # single photo (mixed animation/document batches send separately).
-        use_caption = bool(
-            caption
-            and len(caption) <= 1024
-            and photos
-            and not documents
-            and not animations
+        return await send_response_images(
+            update.message, images, reply_to_message_id, caption, caption_parse_mode
         )
-        caption_sent = False
-
-        # Send animations (GIFs) individually — they cannot be mixed into a
-        # photo album.
-        for img in animations:
-            try:
-                with open_validated(img) as f:
-                    await update.message.reply_animation(
-                        animation=f,
-                        reply_to_message_id=reply_to_message_id,
-                    )
-                await asyncio.sleep(0.5)
-            except Exception as e:
-                logger.warning(
-                    "Failed to send animation",
-                    path=str(img.path),
-                    error=str(e),
-                )
-
-        # Send raster photos as a single album (Telegram groups 2-10 items)
-        if photos:
-            try:
-                if len(photos) == 1:
-                    # Prefer the per-image caption captured from the MCP
-                    # send_image_to_user call when one was supplied; otherwise
-                    # fall back to the response-text caption.
-                    single = photos[0]
-                    per_image_caption = (
-                        single.original_reference
-                        if single.original_reference
-                        and single.original_reference != str(single.path)
-                        else None
-                    )
-                    if per_image_caption and len(per_image_caption) > 1024:
-                        # Telegram rejects captions over 1024 chars — truncate so
-                        # the photo still delivers instead of silently failing.
-                        per_image_caption = per_image_caption[:1021] + "…"
-                    if per_image_caption:
-                        photo_caption: Optional[str] = per_image_caption
-                        photo_parse_mode: Optional[str] = None
-                    elif use_caption:
-                        photo_caption = caption
-                        photo_parse_mode = caption_parse_mode
-                    else:
-                        photo_caption = None
-                        photo_parse_mode = None
-                    with open_validated(single) as f:
-                        await update.message.reply_photo(
-                            photo=f,
-                            reply_to_message_id=reply_to_message_id,
-                            caption=photo_caption,
-                            parse_mode=photo_parse_mode,
-                        )
-                    caption_sent = use_caption and not per_image_caption
-                else:
-                    # ExitStack closes every handle on exit — including the
-                    # case where open() fails partway through the loop, which a
-                    # plain try/finally around send_media_group would leak.
-                    with contextlib.ExitStack() as stack:
-                        media = []
-                        for idx, img in enumerate(photos[:10]):
-                            fh = stack.enter_context(open_validated(img))
-                            media.append(
-                                InputMediaPhoto(
-                                    media=fh,
-                                    caption=(
-                                        caption if use_caption and idx == 0 else None
-                                    ),
-                                    parse_mode=(
-                                        caption_parse_mode
-                                        if use_caption and idx == 0
-                                        else None
-                                    ),
-                                )
-                            )
-                        await update.message.chat.send_media_group(
-                            media=media,
-                            reply_to_message_id=reply_to_message_id,
-                        )
-                        caption_sent = use_caption
-                    if len(photos) > 10:
-                        await update.message.reply_text(
-                            f"Note: only the first 10 of {len(photos)} images "
-                            "were sent (Telegram album limit)."
-                        )
-            except Exception as e:
-                logger.warning("Failed to send photo album", error=str(e))
-
-        # Send SVGs / large files as documents (one by one — can't mix in album)
-        for img in documents:
-            try:
-                with open_validated(img) as f:
-                    await update.message.reply_document(
-                        document=f,
-                        filename=img.path.name,
-                        reply_to_message_id=reply_to_message_id,
-                    )
-                await asyncio.sleep(0.5)
-            except Exception as e:
-                logger.warning(
-                    "Failed to send document image",
-                    path=str(img.path),
-                    error=str(e),
-                )
-
-        return caption_sent
 
     async def _deliver_response(
         self,
@@ -1602,7 +1577,7 @@ class MessageOrchestrator:
         caption_embedded = False
         if images and len(formatted_messages) == 1:
             msg = formatted_messages[0]
-            if msg.text and len(msg.text) <= 1024:
+            if msg.text and len(msg.text) <= 1024 and not msg.file_markup:
                 # Set before awaiting: a partial failure inside _send_images must
                 # not cause a second full pass over the same attachments.
                 images_sent = True
@@ -1625,7 +1600,7 @@ class MessageOrchestrator:
                     await update.message.reply_text(
                         message.text,
                         parse_mode=message.parse_mode,
-                        reply_markup=None,  # No keyboards in agentic mode
+                        reply_markup=message.file_markup,
                         reply_to_message_id=(
                             update.message.message_id if i == 0 else None
                         ),
@@ -1643,7 +1618,7 @@ class MessageOrchestrator:
                                 if message.parse_mode
                                 else message.text
                             ),
-                            reply_markup=None,
+                            reply_markup=message.file_markup,
                             reply_to_message_id=(
                                 update.message.message_id if i == 0 else None
                             ),
@@ -1758,7 +1733,7 @@ class MessageOrchestrator:
                 interrupt_event=interrupt_event,
             )
 
-            context.user_data["claude_session_id"] = claude_response.session_id
+            remember_run_session(context, claude_response, force_new)
 
             # Charge whatever Claude reports, including on a run flagged
             # is_error: error_max_turns and the max_budget_usd cap both burn real
@@ -1816,10 +1791,6 @@ class MessageOrchestrator:
                     )
                 ], False
 
-            # New session produced a usable result — clear the one-shot flag now.
-            if force_new:
-                context.user_data["force_new_session"] = False
-
             # Settle here rather than only in the finally: the near-limit warning
             # is derived from the post-settlement total, and the reply is composed
             # just below. The finally still runs — settling an already-settled id
@@ -1839,7 +1810,9 @@ class MessageOrchestrator:
                 response_content = response_content + "\n\n_(Interrupted by user)_"
             if budget_notice:
                 response_content = f"{response_content}\n\n⚠️ {budget_notice}"
-            return formatter.format_claude_response(response_content), True
+            messages = formatter.format_claude_response(response_content)
+            add_answer_file(context, update, messages, response_content)
+            return messages, True
 
         except Exception as e:
             logger.error(
@@ -1856,8 +1829,7 @@ class MessageOrchestrator:
             # A timeout keeps the session: the CLI saved the conversation up to
             # it, and a follow-up ("continue", "why no answer?") needs that
             # context (owner's call, 2026-10-20). A forked id from the run wins.
-            if isinstance(e, ClaudeTimeoutError) and e.session_id:
-                context.user_data["claude_session_id"] = e.session_id
+            remember_run_timeout(context, e)
             # What Claude wrote before the timeout reaches the user, as a Stop's
             # partial text does, instead of being replaced by the error alone.
             partial = e.partial_content if isinstance(e, ClaudeTimeoutError) else ""
@@ -1942,7 +1914,9 @@ class MessageOrchestrator:
                     # Drafts in private chats and in forum topics (the
                     # multi-project layout). A topic that rejects drafts falls
                     # back to verbose progress edits on its own.
-                    if self._drafts_supported(chat, update.message.message_thread_id):
+                    if self._get_verbose_level(context) and self._drafts_supported(
+                        chat, update.message.message_thread_id
+                    ):
                         draft_streamer = DraftStreamer(
                             bot=context.bot,
                             chat_id=chat.id,
@@ -2065,7 +2039,12 @@ class MessageOrchestrator:
                 file_handler = None
 
         if not file_handler:
-            file = await document.get_file()
+            try:
+                file = await document.get_file()
+            except Exception:
+                logger.exception("Could not retrieve Telegram document")
+                await progress_msg.edit_text("Could not retrieve the document.")
+                return
             # Re-check the resolved Telegram File metadata: the Document's
             # declared size may be absent or understated.
             if exceeds_upload_limit(getattr(file, "file_size", None), max_size):
@@ -2075,7 +2054,12 @@ class MessageOrchestrator:
                     f"Max: {max_mb}MB."
                 )
                 return
-            file_bytes = await file.download_as_bytearray()
+            try:
+                file_bytes = await file.download_as_bytearray()
+            except Exception:
+                logger.exception("Could not download Telegram document")
+                await progress_msg.edit_text("Could not download the document.")
+                return
             # Final hard cap on the bytes actually received, so a metadata size
             # that lied (or was missing) cannot push an over-limit payload
             # through to Claude.
@@ -2159,22 +2143,14 @@ class MessageOrchestrator:
         await chat.send_action("typing")
         progress_msg = await update.message.reply_text("Working...")
 
+        handed_off = False
         try:
-            photo = update.message.photo[-1]
-            processed_image = await image_handler.process_image(
-                photo, update.message.caption
-            )
-            fmt = (processed_image.metadata or {}).get("format", "png")
-            images = [
-                {
-                    "data": processed_image.base64_data,
-                    "media_type": _MEDIA_TYPE_MAP.get(fmt, "image/png"),
-                }
-            ]
+            prompt, images = await photo_prompt(image_handler, update.message)
+            handed_off = True
             await self._handle_agentic_media_message(
                 update=update,
                 context=context,
-                prompt=processed_image.prompt,
+                prompt=prompt,
                 progress_msg=progress_msg,
                 user_id=user_id,
                 chat=chat,
@@ -2184,11 +2160,14 @@ class MessageOrchestrator:
         except Exception as e:
             from .handlers.message import _format_error_message
 
-            # progress_msg may already be deleted by the media handler — reply
-            # fresh instead of editing a deleted message (which masks the error).
-            await update.effective_message.reply_text(
-                _format_error_message(e), parse_mode="HTML"
-            )
+            if handed_off:
+                await update.effective_message.reply_text(
+                    _format_error_message(e), parse_mode="HTML"
+                )
+            else:
+                await progress_msg.edit_text(
+                    _format_error_message(e), parse_mode="HTML"
+                )
             logger.error(
                 "Claude photo processing failed", error=str(e), user_id=user_id
             )
@@ -2210,17 +2189,27 @@ class MessageOrchestrator:
         await chat.send_action("typing")
         progress_msg = await update.message.reply_text("Transcribing...")
 
+        handed_off = False
         try:
             voice = update.message.voice
             processed_voice = await voice_handler.process_voice_message(
                 voice, update.message.caption
             )
+            prompt = await reviewed_voice_prompt(
+                processed_voice,
+                update.message.caption,
+                self.settings.voice_review_transcription,
+            )
+            if prompt is None:
+                await progress_msg.edit_text("Voice request cancelled or expired.")
+                return
 
             await progress_msg.edit_text("Working...")
+            handed_off = True
             await self._handle_agentic_media_message(
                 update=update,
                 context=context,
-                prompt=processed_voice.prompt,
+                prompt=prompt,
                 progress_msg=progress_msg,
                 user_id=user_id,
                 chat=chat,
@@ -2229,11 +2218,14 @@ class MessageOrchestrator:
         except Exception as e:
             from .handlers.message import _format_error_message
 
-            # progress_msg may already be deleted by the media handler — reply
-            # fresh instead of editing a deleted message (which masks the error).
-            await update.effective_message.reply_text(
-                _format_error_message(e), parse_mode="HTML"
-            )
+            if handed_off:
+                await update.effective_message.reply_text(
+                    _format_error_message(e), parse_mode="HTML"
+                )
+            else:
+                await progress_msg.edit_text(
+                    _format_error_message(e), parse_mode="HTML"
+                )
             logger.error(
                 "Claude voice processing failed", error=str(e), user_id=user_id
             )
@@ -2347,9 +2339,7 @@ class MessageOrchestrator:
     ) -> None:
         """Forward unknown slash commands to Claude in agentic mode.
 
-        Known commands are handled by their own CommandHandlers (group 0);
-        this handler fires for *every* COMMAND message in group 10 but returns
-        immediately when the command is registered, preventing double execution.
+        Registered commands are handled earlier in the same PTB group.
         """
         msg = update.effective_message
         if not msg or not msg.text:
@@ -2411,13 +2401,12 @@ class MessageOrchestrator:
         /repo          — list subdirectories with git indicators
         /repo <name>   — switch to that directory, resume session if available
         """
-        args = update.message.text.split()[1:] if update.message.text else []
+        target_name = command_tail(update.message.text).strip()
         base = self._navigation_root(context)
         current_dir = context.user_data.get("current_directory", base)
 
-        if args:
+        if target_name:
             # Switch to named repo
-            target_name = args[0]
             # resolve() + is_dir() stat the FS: keep them off the event loop.
             target_path = await asyncio.to_thread(
                 self._resolve_within_approved, target_name, base
@@ -2429,8 +2418,6 @@ class MessageOrchestrator:
                 )
                 return
 
-            context.user_data["current_directory"] = target_path
-
             # Try to find a resumable session
             claude_integration = context.bot_data.get("claude_integration")
             session_id = None
@@ -2440,10 +2427,11 @@ class MessageOrchestrator:
                 )
                 if existing:
                     session_id = existing.session_id
-            context.user_data["claude_session_id"] = session_id
-
             # Off the event loop, like the listing below (slow/networked FS).
             is_git = await asyncio.to_thread((target_path / ".git").is_dir)
+            context.user_data.update(
+                current_directory=target_path, claude_session_id=session_id
+            )
             git_badge = " (git)" if is_git else ""
             session_badge = " · session resumed" if session_id else ""
 
@@ -2492,36 +2480,29 @@ class MessageOrchestrator:
             )
             return
 
-        lines: List[str] = []
-        keyboard_rows: List[list] = []  # type: ignore[type-arg]
+        rows: list[tuple[str, InlineKeyboardButton | None]] = []
         current_name = current_dir.name if current_dir != base else None
 
         for name, is_git in entries:
             icon = "\U0001f4e6" if is_git else "\U0001f4c1"
             marker = " \u25c0" if name == current_name else ""
-            lines.append(f"{icon} <code>{escape_html(name)}/</code>{marker}")
-
-        # Build inline keyboard (2 per row). Telegram caps callback_data at
-        # 64 UTF-8 bytes; a name that overflows would break the whole reply,
-        # so omit its button (the name still shows in the text list above).
-        for i in range(0, len(entries), 2):
-            row = []
-            for j in range(2):
-                if i + j < len(entries):
-                    name = entries[i + j][0]
-                    if len(f"cd:{name}".encode("utf-8")) > 64:
-                        continue
-                    row.append(InlineKeyboardButton(name, callback_data=f"cd:{name}"))
-            if row:
-                keyboard_rows.append(row)
-
-        reply_markup = InlineKeyboardMarkup(keyboard_rows)
-
-        await update.message.reply_text(
-            "<b>Repos</b>\n\n" + "\n".join(lines),
-            parse_mode="HTML",
-            reply_markup=reply_markup,
+            rows.append(
+                (
+                    f"{icon} <code>{escape_html(name)}/</code>{marker}",
+                    directory_button(name),
+                )
+            )
+        controls = (
+            [InlineKeyboardButton("Workspace root", callback_data="cd:/")]
+            if current_dir != base
+            else None
         )
+        for text, markup in listing_pages(
+            "<b>Repos</b>", rows, columns=2, controls=controls
+        ):
+            await update.message.reply_text(
+                text, parse_mode="HTML", reply_markup=markup
+            )
 
     async def cmd_schedule(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -2567,7 +2548,8 @@ class MessageOrchestrator:
             "<code>/schedule remove &lt;job_id&gt;</code>"
         )
 
-        args = update.message.text.split()[1:] if update.message.text else []
+        text = update.message.text or ""
+        args = text.split()[1:]
         sub = args[0].lower() if args else ""
 
         if sub == "list":
@@ -2578,19 +2560,19 @@ class MessageOrchestrator:
                 lines: List[str] = []
                 for job in jobs:
                     job_id = job.get("job_id", "?")
-                    job_name = job.get("job_name", "?")
-                    cron_expr = job.get("cron_expression", "?")
+                    job_name = _truncate(str(job.get("job_name", "?")), 120)
+                    cron_expr = _truncate(str(job.get("cron_expression", "?")), 100)
                     next_run = self._scheduler_next_run(scheduler, job_id)
-                    next_str = f" · next {next_run}" if next_run else ""
+                    next_str = f" · next {next_run}" if next_run else " · no future run"
                     lines.append(
                         f"<code>{escape_html(str(job_id))}</code> · "
                         f"<b>{escape_html(str(job_name))}</b> · "
                         f"<code>{escape_html(str(cron_expr))}</code>{next_str}"
                     )
-                await update.message.reply_text(
-                    "<b>Scheduled jobs</b>\n\n" + "\n".join(lines),
-                    parse_mode="HTML",
-                )
+                for chunk, _ in listing_pages(
+                    "<b>Scheduled jobs</b>", [(line, None) for line in lines]
+                ):
+                    await update.message.reply_text(chunk, parse_mode="HTML")
 
         elif sub == "add":
             # /schedule add <m> <h> <dom> <mon> <dow> <prompt...>
@@ -2598,8 +2580,8 @@ class MessageOrchestrator:
                 await update.message.reply_text(usage, parse_mode="HTML")
                 return
             cron_expression = " ".join(args[1:6])
-            prompt = " ".join(args[6:]).strip()
-            if not prompt:
+            prompt = command_tail(text, fields=7)
+            if not prompt.strip():
                 await update.message.reply_text(usage, parse_mode="HTML")
                 return
             job_name = prompt.split()[0][:40] or "job"
@@ -2638,7 +2620,15 @@ class MessageOrchestrator:
             job_id = args[1]
             # remove_job reports whether an active job actually existed, so a
             # typo'd id no longer gets a confident "Removed".
-            if await scheduler.remove_job(job_id):
+            try:
+                removed = await scheduler.remove_job(job_id)
+            except Exception:
+                logger.exception("Failed to remove scheduled job", job_id=job_id)
+                await update.message.reply_text(
+                    "Failed to remove job. The details have been logged."
+                )
+                return
+            if removed:
                 await update.message.reply_text(
                     f"Removed job <code>{escape_html(str(job_id))}</code>.",
                     parse_mode="HTML",
@@ -2707,16 +2697,22 @@ class MessageOrchestrator:
                 cursor = await conn.execute(
                     "SELECT provider, event_type, delivery_id, processed, "
                     "attempts, last_error FROM webhook_events "
-                    "WHERE attempts > 0 OR processed = 2 "
-                    "ORDER BY COALESCE(last_attempt_at, received_at) DESC LIMIT 15"
+                    "WHERE processed IN (0, 2) OR attempts > 0 "
+                    "ORDER BY CASE WHEN processed = 1 THEN 1 ELSE 0 END, "
+                    "COALESCE(last_attempt_at, received_at) DESC LIMIT 15"
                 )
                 rows = [dict(r) for r in await cursor.fetchall()]
+                cursor = await conn.execute(
+                    "SELECT processed, COUNT(*) FROM webhook_events "
+                    "WHERE processed IN (0, 2) GROUP BY processed"
+                )
+                counts = dict(await cursor.fetchall())
         except Exception:
             logger.exception("Failed to load webhook events for /events")
             await update.message.reply_text("Failed to load webhook events.")
             return
 
-        if not rows:
+        if not rows and not counts:
             await update.message.reply_text("No failed or retrying webhook events.")
             return
 
@@ -2724,8 +2720,8 @@ class MessageOrchestrator:
         lines: List[str] = []
         for r in rows:
             icon = state_icon.get(int(r.get("processed") or 0), "?")
-            delivery = str(r.get("delivery_id") or "?")[:16]
-            etype = str(r.get("event_type") or "?")
+            delivery = _truncate(str(r.get("delivery_id") or "?"), 200)
+            etype = _truncate(str(r.get("event_type") or "?"), 110)
             attempts = r.get("attempts") or 0
             err = str(r.get("last_error") or "")
             if len(err) > 120:
@@ -2736,11 +2732,14 @@ class MessageOrchestrator:
                 f"<code>{escape_html(delivery)}</code> · {attempts} att.{err_line}"
             )
 
-        await update.message.reply_text(
-            "<b>Webhook events</b> (failed / retrying / dead-letter)\n\n"
-            + "\n".join(lines),
-            parse_mode="HTML",
+        header = (
+            f"<b>Webhook events</b>\nPending {counts.get(0, 0)} · "
+            f"Exhausted {counts.get(2, 0)}"
         )
+        for chunk, _ in listing_pages(
+            header, [(line, None) for line in lines] or [("No retries recorded.", None)]
+        ):
+            await update.message.reply_text(chunk, parse_mode="HTML")
 
         audit_logger = context.bot_data.get("audit_logger")
         if audit_logger:
@@ -2756,11 +2755,20 @@ class MessageOrchestrator:
         await query.answer()
 
         data = query.data
-        _, project_name = data.split(":", 1)
+        action, project_name = data.split(":", 1)
+        root = self._navigation_root(context)
+        if action == "cdh":
+            found = await asyncio.to_thread(find_directory_name, root, project_name)
+            if found is None:
+                await query.edit_message_text("Directory no longer available.")
+                return
+            project_name = found
 
         # resolve() + is_dir() stat the FS: keep them off the event loop.
         new_path = await asyncio.to_thread(
-            self._resolve_within_approved, project_name, self._navigation_root(context)
+            self._resolve_within_approved,
+            "." if project_name == "/" else project_name,
+            root,
         )
 
         if new_path is None:
@@ -2769,8 +2777,6 @@ class MessageOrchestrator:
                 parse_mode="HTML",
             )
             return
-
-        context.user_data["current_directory"] = new_path
 
         # Look for a resumable session instead of always clearing
         claude_integration = context.bot_data.get("claude_integration")
@@ -2781,17 +2787,26 @@ class MessageOrchestrator:
             )
             if existing:
                 session_id = existing.session_id
-        context.user_data["claude_session_id"] = session_id
-
         # Off the event loop, like the /repo listing (slow/networked FS).
         is_git = await asyncio.to_thread((new_path / ".git").is_dir)
+        context.user_data.update(
+            current_directory=new_path, claude_session_id=session_id
+        )
         git_badge = " (git)" if is_git else ""
         session_badge = " · session resumed" if session_id else ""
 
+        shown = "/" if project_name == "/" else f"{project_name}/"
         await query.edit_message_text(
-            f"Switched to <code>{escape_html(project_name)}/</code>"
+            f"Switched to <code>{escape_html(shown)}</code>"
             f"{git_badge}{session_badge}",
             parse_mode="HTML",
+            reply_markup=(
+                InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("Workspace root", callback_data="cd:/")]]
+                )
+                if new_path != root
+                else None
+            ),
         )
 
         # Audit log
@@ -2829,6 +2844,8 @@ class MessageOrchestrator:
         # anything outside that root would let a tap cross the boundary.
         root = self._navigation_root(context)
         limit = 15
+        now = datetime.now(UTC)
+        valid_since = now - timedelta(hours=self.settings.session_timeout_hours)
 
         entries: List[_SessionEntry] = []
         by_id: Dict[str, _SessionEntry] = {}
@@ -2850,6 +2867,7 @@ class MessageOrchestrator:
                     session_id=sess.session_id,
                     cwd=sess.project_path,
                     when=when,
+                    available=sess.is_active and when >= valid_since,
                 )
                 by_id[sess.session_id] = entry
                 entries.append(entry)
@@ -2910,6 +2928,18 @@ class MessageOrchestrator:
             for entry, (first_msg, last_msg) in zip(needs_preview, previews):
                 entry.preview = first_msg
                 entry.last_preview = last_msg
+        codex_ids = [
+            entry.session_id
+            for entry in entries
+            if session_provider(entry.session_id) == "codex"
+        ]
+        if storage is not None and codex_ids:
+            previews_by_id = await storage.messages.get_session_previews(
+                user_id, codex_ids
+            )
+            for entry in entries:
+                if entry.session_id in previews_by_id:
+                    entry.preview, entry.last_preview = previews_by_id[entry.session_id]
 
         # Which session the *next* message in the current directory would
         # actually resume. Not necessarily the id in user_data: after a timeout
@@ -2920,27 +2950,45 @@ class MessageOrchestrator:
         )
         resumable_id: Optional[str] = None
         claude_integration = context.bot_data.get("claude_integration")
-        if claude_integration is not None:
+        if claude_integration is not None and not context.user_data.get(
+            "force_new_session"
+        ):
             try:
-                resumable = await claude_integration.find_resumable_session(
-                    user_id, Path(current_dir)
+                provider = (
+                    await claude_integration.get_provider(user_id, Path(current_dir))
+                    if isinstance(claude_integration, AgentRouter)
+                    else "claude"
                 )
-                resumable_id = resumable.session_id if resumable else None
+                resumable_id = next(
+                    (
+                        entry.session_id
+                        for entry in entries
+                        if entry.session_id == current_session_id
+                        and entry.available
+                        and session_provider(entry.session_id) == provider
+                        and Path(entry.cwd).resolve() == Path(current_dir).resolve()
+                    ),
+                    None,
+                )
+                if resumable_id is None:
+                    resumable = await claude_integration.find_resumable_session(
+                        user_id, Path(current_dir)
+                    )
+                    resumable_id = resumable.session_id if resumable else None
             except Exception:
                 logger.debug("Resumable-session lookup failed for /sessions")
 
-        lines: list[str] = []
-        keyboard_rows: list[list[InlineKeyboardButton]] = []
+        rows: list[tuple[str, InlineKeyboardButton | None]] = []
 
         for i, sess in enumerate(entries, 1):
             # Show relative path from the scoping root if possible
             try:
-                display_path = Path(sess.cwd).relative_to(root)
+                display_path = str(Path(sess.cwd).relative_to(root))
             except ValueError:
                 display_path = Path(sess.cwd).name or sess.cwd
 
             short_id = sess.session_id.removeprefix(CODEX_PREFIX)[:8]
-            age_s = max(0, int((datetime.now(UTC) - sess.when).total_seconds()))
+            age_s = max(0, int((now - sess.when).total_seconds()))
             if age_s >= 86400:
                 age_str = f"{age_s // 86400}d ago"
             elif age_s >= 3600:
@@ -2960,48 +3008,45 @@ class MessageOrchestrator:
             origin = " · local" if sess.is_local else ""
             if session_provider(sess.session_id) == "codex":
                 origin += " · Codex"
+            if not sess.available:
+                origin += " · archived"
             preview = ""
             if sess.preview:
-                first_line = escape_html(_truncate(sess.preview, 40))
+                first_line = escape_html(_truncate(redact_secrets(sess.preview), 40))
                 preview += _PREVIEW_INDENT + f"<i>{first_line}</i>"
             if sess.last_preview and sess.last_preview != sess.preview:
                 # The latest prompt is what identifies a long-running session;
                 # its opening line usually does not.
-                last_line = escape_html(_truncate(sess.last_preview, 40))
+                last_line = escape_html(
+                    _truncate(redact_secrets(sess.last_preview), 40)
+                )
                 preview += _PREVIEW_INDENT + f"↳ <i>{last_line}</i>"
-            lines.append(
-                f"{i}. <code>{escape_html(str(display_path))}/</code>"
+            path_text = display_path
+            if len(path_text) > 160:
+                path_text = "…" + path_text[-159:]
+            line = (
+                f"{i}. <code>{escape_html(path_text)}/</code>"
                 f" · <code>{short_id}</code> · {age_str}{origin}{marker}{preview}"
             )
 
             # Provider-prefixed and externally stored IDs may exceed Telegram's
             # callback limit; retain the row but omit an unusable button.
             callback_data = f"resume:{sess.session_id}"
-            if len(callback_data.encode("utf-8")) > 64:
+            if not sess.available or len(callback_data.encode("utf-8")) > 64:
+                rows.append((line, None))
                 continue
             # Button text: show first words of the conversation
             btn_label = f"{short_id}"
             if sess.preview:
-                btn_msg = sess.preview[:30]
-                if len(sess.preview) > 30:
-                    btn_msg += "…"
+                btn_msg = _truncate(redact_secrets(sess.preview), 30)
                 btn_label = f"{short_id} {btn_msg}"
-            keyboard_rows.append(
-                [
-                    InlineKeyboardButton(
-                        btn_label,
-                        callback_data=callback_data,
-                    )
-                ]
+            rows.append(
+                (line, InlineKeyboardButton(btn_label, callback_data=callback_data))
             )
-
-        reply_markup = InlineKeyboardMarkup(keyboard_rows)
-
-        await update.message.reply_text(
-            "<b>Sessions</b>\n\n" + "\n".join(lines),
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-        )
+        for text, markup in listing_pages("<b>Sessions</b>", rows):
+            await update.message.reply_text(
+                text, parse_mode="HTML", reply_markup=markup
+            )
 
     async def _agentic_resume_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -3022,6 +3067,7 @@ class MessageOrchestrator:
         root = self._navigation_root(context)
 
         from ..claude.local_sessions import (
+            _SESSION_ID_RE,
             _claude_projects_dir,
             _encode_path,
             _is_within,
@@ -3047,12 +3093,25 @@ class MessageOrchestrator:
                         "and cannot be resumed."
                     )
                     return
+                last_used = record.last_used
+                if last_used.tzinfo is None:
+                    last_used = last_used.replace(tzinfo=UTC)
+                if not record.is_active or (
+                    datetime.now(UTC) - last_used
+                    > timedelta(hours=self.settings.session_timeout_hours)
+                ):
+                    await query.edit_message_text(
+                        "This session is archived and cannot be resumed."
+                    )
+                    return
                 cwd = record.project_path
 
         # 2. Sessions found on disk have no Telegram owner (CLI, VS Code,
         #    another operator), so only admins may reach into them.
         if cwd is None:
-            if not self.settings.is_admin(user_id):
+            if not self.settings.is_admin(user_id) or not _SESSION_ID_RE.fullmatch(
+                session_id
+            ):
                 logger.warning(
                     "Rejected local session resume for non-admin",
                     user_id=user_id,
@@ -3096,14 +3155,16 @@ class MessageOrchestrator:
         #    otherwise the approved directory). Without this a user could jump
         #    a topic to another project's session and bind the thread state to
         #    a session ID that does not belong to it.
-        if not cwd or not _is_within(Path(cwd), root):
+        if (
+            not cwd
+            or not _is_within(Path(cwd), root)
+            or not await asyncio.to_thread(Path(cwd).is_dir)
+        ):
             await query.edit_message_text(
                 "❌ That session's working directory could not be confirmed "
                 "inside the current project root and cannot be resumed.",
             )
             return
-
-        context.user_data["current_directory"] = Path(cwd)
 
         router = context.bot_data.get("claude_integration")
         if isinstance(router, AgentRouter):
@@ -3115,7 +3176,9 @@ class MessageOrchestrator:
                 await query.edit_message_text(escape_html(str(exc)), parse_mode="HTML")
                 return
 
-        context.user_data["claude_session_id"] = session_id
+        context.user_data.update(
+            current_directory=Path(cwd), claude_session_id=session_id
+        )
         context.user_data.pop("force_new_session", None)
 
         short_id = session_id.removeprefix(CODEX_PREFIX)[:8]

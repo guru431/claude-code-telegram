@@ -30,7 +30,7 @@ async def test_stale_topic_already_deleted_is_only_deactivated(tmp_path):
         MagicMock(), repository, sync_action_interval_seconds=0.0
     )
     bot = AsyncMock()
-    bot.delete_forum_topic.side_effect = TelegramError("message thread not found")
+    bot.close_forum_topic.side_effect = TelegramError("message thread not found")
     stale = ProjectThreadModel("gone", 123, 456, "Gone")
     result = TopicSyncResult()
 
@@ -39,7 +39,7 @@ async def test_stale_topic_already_deleted_is_only_deactivated(tmp_path):
     assert result.closed == 0
     assert result.deactivated == 1
     repository.set_active.assert_awaited_once()
-    bot.close_forum_topic.assert_not_awaited()
+    bot.delete_forum_topic.assert_not_awaited()
 
 
 @pytest.fixture
@@ -173,9 +173,8 @@ async def test_sync_deactivates_stale_projects(tmp_path: Path, db_manager) -> No
     assert result.closed == 1
     assert app2
     assert app2[0].is_active is False
-    # Stale topics are removed via delete_forum_topic (close is only the
-    # fallback when delete is unsupported).
-    bot.delete_forum_topic.assert_called_once_with(
+    bot.delete_forum_topic.assert_not_awaited()
+    bot.close_forum_topic.assert_awaited_once_with(
         chat_id=-1001234567890,
         message_thread_id=102,
     )
@@ -734,13 +733,13 @@ async def test_mapping_failure_with_failed_cleanup_still_propagates(
     bot.delete_forum_topic.assert_awaited_once()
 
 
-async def test_stale_mapping_stays_active_when_delete_and_close_both_fail(
+async def test_stale_mapping_stays_active_when_close_fails(
     tmp_path: Path, db_manager
 ) -> None:
     """A failed cleanup must remain retryable.
 
-    Regression: the mapping was deactivated in a ``finally`` even when both
-    delete and close failed. list_stale_active_mappings only returns active
+    Regression: the mapping was deactivated even when close failed.
+    list_stale_active_mappings only returns active
     rows, so the orphaned topic was never picked up again by any later sync.
     """
     approved = tmp_path / "projects"
@@ -780,8 +779,7 @@ async def test_stale_mapping_stays_active_when_delete_and_close_both_fail(
         sync_action_interval_seconds=0.0,
     )
 
-    # Both cleanup calls fail transiently (e.g. Telegram 500).
-    bot.delete_forum_topic = AsyncMock(side_effect=TelegramError("delete boom"))
+    # Closing fails transiently.
     bot.close_forum_topic = AsyncMock(side_effect=TelegramError("close boom"))
 
     result = await reduced_manager.sync_topics(bot, chat_id=-100777)
@@ -797,7 +795,7 @@ async def test_stale_mapping_stays_active_when_delete_and_close_both_fail(
     assert app2[0].is_active is True
 
     # Next run, Telegram is healthy again -> the orphan is finally retired.
-    bot.delete_forum_topic = AsyncMock()
+    bot.close_forum_topic = AsyncMock()
     retry = await reduced_manager.sync_topics(bot, chat_id=-100777)
 
     assert retry.closed == 1

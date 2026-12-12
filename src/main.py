@@ -5,7 +5,7 @@ import asyncio
 import logging
 import signal
 import sys
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -548,9 +548,10 @@ async def run_application(app: Dict[str, Any]) -> int:
         maintenance_scheduler = _MaintenanceScheduler(
             job_defaults={"misfire_grace_time": 3600, "coalesce": True},
         )
+        cleanup_trigger = _MaintenanceCronTrigger(hour=4, minute=30)
         maintenance_scheduler.add_job(
             _daily_maintenance,
-            trigger=_MaintenanceCronTrigger(hour=4, minute=30),
+            trigger=cleanup_trigger,
             name="daily_maintenance",
         )
 
@@ -563,6 +564,33 @@ async def run_application(app: Dict[str, Any]) -> int:
             )
 
             from src.api.server import retry_pending_webhooks
+
+            async def _warn_about_expiring_webhooks() -> None:
+                try:
+                    cleanup_at = cleanup_trigger.get_next_fire_time(
+                        None, datetime.now(UTC)
+                    )
+                    if cleanup_at is None:
+                        return
+                    pending = await storage.webhooks.count_pending_expiring(
+                        config.data_retention_days, cleanup_at
+                    )
+                    if pending:
+                        logger.warning(
+                            "Pending webhook deliveries expire before retention cleanup",
+                            count=pending,
+                            cleanup_at=cleanup_at.isoformat(),
+                        )
+                except Exception:
+                    logger.exception("Could not check webhook retention")
+
+            if config.data_retention_days:
+                maintenance_scheduler.add_job(
+                    _warn_about_expiring_webhooks,
+                    trigger=_MaintenanceCronTrigger(hour=4, minute=0),
+                    name="warn_expiring_webhooks",
+                    misfire_grace_time=1500,
+                )
 
             async def _webhook_retry_sweep() -> None:
                 try:
@@ -598,16 +626,15 @@ async def run_application(app: Dict[str, Any]) -> int:
                         approved_directory=config.approved_directory,
                         config_path=config.projects_config_path,  # type: ignore[arg-type]
                     )
-                    if not new_projects:
-                        _log.info("Nightly discovery: no new projects found")
-                        return
-
                     _log.info(
-                        "Nightly discovery: new projects added",
+                        "Nightly discovery finished",
                         new_slugs=[p["slug"] for p in new_projects],
                         total=total,
                     )
+                except Exception:
+                    _log.exception("Nightly project discovery failed")
 
+                try:
                     # Reload registry from updated YAML
                     fresh_registry = await asyncio.to_thread(
                         load_project_registry,
@@ -642,7 +669,7 @@ async def run_application(app: Dict[str, Any]) -> int:
                     )
 
                 except Exception:
-                    _log.exception("Nightly project discovery failed")
+                    _log.exception("Nightly project topic sync failed")
 
             discovery_scheduler = _DiscoveryScheduler(
                 job_defaults={"misfire_grace_time": 3600, "coalesce": True},

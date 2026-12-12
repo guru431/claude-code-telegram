@@ -15,7 +15,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from ..config.settings import Settings
 from ..events.bus import EventBus
-from ..events.types import MAX_WEBHOOK_ATTEMPTS, WebhookEvent
+from ..events.types import MAX_WEBHOOK_ATTEMPTS, WebhookEvent, webhook_inflight
 from ..storage.database import DatabaseManager
 from .auth import verify_github_signature, verify_shared_secret
 
@@ -156,11 +156,17 @@ def create_api_app(
             # is wrapped: handlers read the payload with .get().
             payload = parsed if isinstance(parsed, dict) else {"payload": parsed}
 
+        event = WebhookEvent(
+            provider=provider,
+            event_type_name=event_type_name,
+            payload=payload,
+            delivery_id=delivery_id,
+        )
         # Atomic dedupe: attempt INSERT first, only publish if new
         if db_manager and delivery_id:
             is_new = await _try_record_webhook(
                 db_manager,
-                event_id=str(uuid.uuid4()),
+                event_id=event.id,
                 provider=provider,
                 event_type=event_type_name,
                 delivery_id=delivery_id,
@@ -177,15 +183,13 @@ def create_api_app(
                     "delivery_id": delivery_id,
                 }
 
-        # Publish event to the bus
-        event = WebhookEvent(
-            provider=provider,
-            event_type_name=event_type_name,
-            payload=payload,
-            delivery_id=delivery_id,
-        )
-
-        await event_bus.publish(event)
+        inflight = webhook_inflight(event_bus)
+        inflight.add(delivery_id)
+        try:
+            await event_bus.publish(event)
+        except BaseException:
+            inflight.discard(delivery_id)
+            raise
 
         logger.info(
             "Webhook received and published",
@@ -246,63 +250,105 @@ async def _claim_and_replay(
     where_extra: str,
     params: tuple[Any, ...],
 ) -> int:
-    """Atomically claim eligible pending deliveries and re-publish them.
-
-    Both startup recovery and the periodic sweep funnel through here so a row is
-    only ever replayed by one caller at a time. The claim stamps
-    ``last_attempt_at`` in the SAME ``UPDATE ... RETURNING`` that selects the
-    rows, so a concurrent claim (recovery racing the first sweep, or two sweeps)
-    sees the just-stamped timestamp and skips the row within its backoff window
-    instead of replaying the same in-flight delivery twice.
-
-    ``where_extra`` is appended to the ``processed = 0`` predicate; ``params``
-    are bound to it plus the claim timestamp. Returns the number replayed.
-    """
-    now = datetime.now(UTC).isoformat()
+    """Claim each eligible delivery immediately before publishing it."""
+    inflight = webhook_inflight(event_bus)
     try:
         async with db_manager.get_connection() as conn:
             cursor = await conn.execute(
-                "UPDATE webhook_events SET processed = 2, "
-                "last_error = COALESCE(last_error, 'Retry budget exhausted') "
-                "WHERE processed = 0 AND COALESCE(attempts, 0) >= ?" + where_extra,
-                (MAX_WEBHOOK_ATTEMPTS, *params),
+                "SELECT event_id, provider, event_type, delivery_id, "
+                "COALESCE(attempts, 0) AS attempts, CAST(last_attempt_at AS TEXT) AS stamp, "
+                "last_error, payload FROM webhook_events WHERE processed = 0"
+                + where_extra
+                + " ORDER BY received_at, event_id",
+                params,
             )
-            if cursor.rowcount:
-                logger.warning("Webhook retry budget exhausted", count=cursor.rowcount)
-            cursor = await conn.execute(
-                "UPDATE webhook_events SET last_attempt_at = ?, "
-                "attempts = COALESCE(attempts, 0) + 1, last_error = NULL "
-                "WHERE processed = 0 AND COALESCE(attempts, 0) < ?" + where_extra + " "
-                "RETURNING provider, event_type, delivery_id, payload",
-                (now, MAX_WEBHOOK_ATTEMPTS, *params),
-            )
-            rows = list(await cursor.fetchall())
-            await conn.commit()
+            rows = [dict(row) for row in await cursor.fetchall()]
     except Exception:
         logger.exception("Failed to claim webhook events for replay")
         return 0
 
     replayed = 0
     for row in rows:
-        row_dict = dict(row)
+        delivery_id = row["delivery_id"]
+        if delivery_id in inflight:
+            continue
+        inflight.add(delivery_id)
+        published = False
+        stamp = datetime.now(UTC).isoformat()
         try:
-            raw = row_dict.get("payload")
-            payload: Dict[str, Any] = json.loads(raw) if raw else {}
+            claimed = await _claim_delivery(db_manager, row, stamp)
+            if not claimed:
+                continue
+            event = _restore_webhook_event(row, stamp)
+            try:
+                await event_bus.publish(event)
+            except BaseException:
+                # Restore the attempt only if nobody has advanced this row.
+                async with db_manager.get_connection() as conn:
+                    await conn.execute(
+                        "UPDATE webhook_events SET attempts = ?, last_attempt_at = ?, "
+                        "last_error = ? WHERE event_id = ? AND processed = 0 AND last_attempt_at = ?",
+                        (
+                            row["attempts"],
+                            row["stamp"],
+                            row["last_error"],
+                            row["event_id"],
+                            stamp,
+                        ),
+                    )
+                    await conn.commit()
+                raise
+            published = True
+            replayed += 1
         except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            # Rows stored before non-object bodies were wrapped on receipt.
-            payload = {"payload": payload}
-        event = WebhookEvent(
-            provider=row_dict["provider"],
-            event_type_name=row_dict["event_type"],
-            payload=payload,
-            delivery_id=row_dict.get("delivery_id") or "",
-            attempt_recorded=True,
-        )
-        await event_bus.publish(event)
-        replayed += 1
+            logger.exception("Could not replay webhook", delivery_id=delivery_id)
+            break
+        finally:
+            if not published:
+                inflight.discard(delivery_id)
     return replayed
+
+
+async def _claim_delivery(db: DatabaseManager, row: dict[str, Any], stamp: str) -> bool:
+    exhausted = row["attempts"] >= MAX_WEBHOOK_ATTEMPTS
+    async with db.get_connection() as conn:
+        cursor = await conn.execute(
+            "UPDATE webhook_events SET last_attempt_at = ?, attempts = ?, "
+            "processed = ?, last_error = ? "
+            "WHERE event_id = ? AND processed = 0 AND last_attempt_at IS ? "
+            "AND COALESCE(attempts, 0) = ?",
+            (
+                stamp,
+                row["attempts"] + (not exhausted),
+                2 if exhausted else 0,
+                (row["last_error"] or "Retry budget exhausted") if exhausted else None,
+                row["event_id"],
+                row["stamp"],
+                row["attempts"],
+            ),
+        )
+        await conn.commit()
+        return cursor.rowcount == 1 and not exhausted
+
+
+def _restore_webhook_event(row: dict[str, Any], stamp: str) -> WebhookEvent:
+    try:
+        raw = row.get("payload")
+        payload: Dict[str, Any] = json.loads(raw) if raw else {}
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        # Rows stored before non-object bodies were wrapped on receipt.
+        payload = {"payload": payload}
+    return WebhookEvent(
+        id=row["event_id"],
+        provider=row["provider"],
+        event_type_name=row["event_type"],
+        payload=payload,
+        delivery_id=row.get("delivery_id") or "",
+        attempt_recorded=True,
+        attempt_stamp=stamp,
+    )
 
 
 async def recover_unprocessed_webhooks(

@@ -544,6 +544,39 @@ class MessageRepository:
             logger.info("Purged old messages", count=affected, days=days)
             return affected
 
+    async def get_session_previews(
+        self, user_id: int, session_ids: list[str]
+    ) -> dict[str, tuple[str, str]]:
+        if not session_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in session_ids)
+        async with self.db.get_connection() as conn:
+            cursor = await conn.execute(
+                "SELECT s.session_id, "
+                "(SELECT substr(prompt, 1, 60) FROM messages "
+                "WHERE session_id = s.session_id AND user_id = s.user_id "
+                "ORDER BY message_id LIMIT 1), "
+                "(SELECT substr(prompt, 1, 60) FROM messages "
+                "WHERE session_id = s.session_id AND user_id = s.user_id "
+                "ORDER BY message_id DESC LIMIT 1) "
+                f"FROM sessions AS s WHERE s.user_id = ? AND s.session_id IN ({placeholders})",
+                (user_id, *session_ids),
+            )
+            return {
+                row[0]: (row[1] or "", row[2] or "") for row in await cursor.fetchall()
+            }
+
+    async def latest_codex_usage(self, user_id: int) -> dict[str, int]:
+        async with self.db.get_connection() as conn:
+            cursor = await conn.execute(
+                "SELECT token_usage FROM messages WHERE user_id = ? AND provider = 'codex' "
+                "AND token_usage IS NOT NULL AND token_usage != '{}' "
+                "ORDER BY message_id DESC LIMIT 1",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+        return json.loads(row[0]) if row else {}
+
     async def get_session_messages(
         self, session_id: str, limit: int = 50
     ) -> List[MessageModel]:
@@ -1117,7 +1150,23 @@ class WebhookEventRepository:
         """Initialize repository."""
         self.db = db_manager
 
+    async def count_pending_expiring(self, days: int, by: datetime) -> int:
+        if days <= 0:
+            return 0
+        async with self.db.get_connection() as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) FROM webhook_events WHERE processed = 0 AND "
+                "datetime(received_at) < datetime(?, '-' || ? || ' days')",
+                (by.isoformat(), days),
+            )
+            row = await cursor.fetchone()
+            return int(row[0]) if row else 0
+
     async def purge_old_webhook_events(self, days: int) -> int:
+        total, _pending = await self.purge_webhook_events_with_counts(days)
+        return total
+
+    async def purge_webhook_events_with_counts(self, days: int) -> tuple[int, int]:
         """Delete webhook events older than ``days`` and return the count.
 
         The webhook_events table records ingestion time in ``received_at``.
@@ -1125,16 +1174,25 @@ class WebhookEventRepository:
         # 0 means "keep forever" (Settings.data_retention_days); a cutoff of
         # ``-0 days`` would instead match every row.
         if days <= 0:
-            return 0
+            return 0, 0
+        cutoff_date = datetime.now(UTC).isoformat()
         async with self.db.get_connection() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cursor = await conn.execute(
+                "SELECT COUNT(*) FROM webhook_events WHERE processed = 0 AND "
+                "datetime(received_at) < datetime(?, '-' || ? || ' days')",
+                (cutoff_date, days),
+            )
+            row = await cursor.fetchone()
+            pending = int(row[0]) if row else 0
             cursor = await conn.execute(
                 """
                 DELETE FROM webhook_events
-                WHERE datetime(received_at) < datetime('now', '-' || ? || ' days')
+                WHERE datetime(received_at) < datetime(?, '-' || ? || ' days')
             """,
-                (days,),
+                (cutoff_date, days),
             )
             await conn.commit()
             affected = cursor.rowcount
             logger.info("Purged old webhook events", count=affected, days=days)
-            return affected
+            return affected, pending

@@ -352,7 +352,7 @@ class GitIntegration:
             file_path: Specific file to diff
 
         Returns:
-            Formatted diff output
+            Raw diff output
         """
         command = ["git", "diff"]
 
@@ -375,22 +375,7 @@ class GitIntegration:
 
         diff_out, _ = await self.execute_git_command(command, repo_path)
 
-        if not diff_out.strip():
-            return "No changes to show"
-
-        # Format diff with indicators
-        lines = []
-        for line in diff_out.split("\n"):
-            if line.startswith("+") and not line.startswith("+++"):
-                lines.append(f"➕ {line[1:]}")
-            elif line.startswith("-") and not line.startswith("---"):
-                lines.append(f"➖ {line[1:]}")
-            elif line.startswith("@@"):
-                lines.append(f"📍 {line}")
-            else:
-                lines.append(line)
-
-        return "\n".join(lines)
+        return diff_out
 
     async def get_file_history(
         self, repo_path: Path, file_path: str, limit: int = 10

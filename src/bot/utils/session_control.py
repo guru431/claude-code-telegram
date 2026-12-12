@@ -10,11 +10,42 @@ After a run, every classic entry point records the run's session the same way
 (:func:`remember_run_session`).
 """
 
+from hashlib import sha256
 from typing import Any, Optional
 
 import structlog
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from ...agents.storage import CODEX_PREFIX
+from ...exceptions import ClaudeTimeoutError
 
 logger = structlog.get_logger()
+
+
+def short_session_id(session_id: str) -> str:
+    return session_id.removeprefix(CODEX_PREFIX)[:8]
+
+
+def session_button_key(session_id: str) -> str:
+    return sha256(session_id.encode("utf-8")).hexdigest()[:20]
+
+
+def export_keyboard(session_id: str) -> InlineKeyboardMarkup:
+    key = session_button_key(session_id)
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "📝 Markdown", callback_data=f"export:markdown:{key}"
+                ),
+                InlineKeyboardButton("🌐 HTML", callback_data=f"export:html:{key}"),
+            ],
+            [
+                InlineKeyboardButton("📋 JSON", callback_data=f"export:json:{key}"),
+                InlineKeyboardButton("Cancel", callback_data="export:cancel"),
+            ],
+        ]
+    )
 
 
 def remember_run_session(context: Any, response: Any, force_new: bool) -> None:
@@ -26,9 +57,19 @@ def remember_run_session(context: Any, response: Any, force_new: bool) -> None:
     just reset. The flag is cleared only on a run the SDK did not flag as an
     error, so the retry after a failed first message still starts fresh.
     """
-    if force_new and not response.is_error:
+    if force_new and response.is_error and response.error_type != "timeout":
+        context.user_data.pop("claude_session_id", None)
+        return
+    if force_new and response.session_id:
         context.user_data["force_new_session"] = False
     context.user_data["claude_session_id"] = response.session_id
+
+
+def remember_run_timeout(context: Any, error: Exception) -> None:
+    if isinstance(error, ClaudeTimeoutError) and error.session_id:
+        context.user_data.update(
+            claude_session_id=error.session_id, force_new_session=False
+        )
 
 
 async def terminate_user_session(context: Any, user_id: int) -> Optional[str]:

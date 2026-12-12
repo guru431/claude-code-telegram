@@ -154,7 +154,9 @@ async def test_delivery_failure_does_not_expose_telegram_exception():
         side_effect=[RuntimeError("markup"), RuntimeError("private-canary"), None]
     )
     update = SimpleNamespace(message=SimpleNamespace(reply_text=reply, message_id=1))
-    message = SimpleNamespace(text="<b>reply</b>", parse_mode="HTML", reply_markup=None)
+    message = SimpleNamespace(
+        text="<b>reply</b>", parse_mode="HTML", reply_markup=None, file_markup=None
+    )
     await _send_formatted_messages(update, [message])
     notice = reply.call_args.args[0]
     assert "Failed to deliver response" in notice and "private-canary" not in notice

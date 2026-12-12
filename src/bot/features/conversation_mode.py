@@ -103,6 +103,9 @@ class ConversationEnhancer:
     def update_context(self, user_id: int, response: ClaudeResponse) -> None:
         """Update conversation context with response."""
         context = self.get_or_create_context(user_id)
+        if context.session_id != response.session_id:
+            context = ConversationContext(user_id=user_id)
+            self.conversation_contexts[user_id] = context
         context.update_from_response(response)
 
         logger.debug(
@@ -283,7 +286,9 @@ class ConversationEnhancer:
         """
         return hashlib.sha256(suggestion.encode("utf-8")).hexdigest()[:12]
 
-    def create_follow_up_keyboard(self, suggestions: List[str]) -> InlineKeyboardMarkup:
+    def create_follow_up_keyboard(
+        self, suggestions: List[str], session_id: Optional[str] = None
+    ) -> InlineKeyboardMarkup:
         """Create keyboard with follow-up suggestions."""
         if not suggestions:
             return InlineKeyboardMarkup([])
@@ -302,16 +307,21 @@ class ConversationEnhancer:
             )
 
         # Add control buttons
-        keyboard.append(
-            [
+        controls = [
+            InlineKeyboardButton(
+                "✅ Continue Coding", callback_data="conversation:continue"
+            )
+        ]
+        if session_id:
+            from ..utils.session_control import session_button_key
+
+            controls.append(
                 InlineKeyboardButton(
-                    "✅ Continue Coding", callback_data="conversation:continue"
-                ),
-                InlineKeyboardButton(
-                    "🛑 End Session", callback_data="conversation:end"
-                ),
-            ]
-        )
+                    "🛑 End Session",
+                    callback_data=f"conversation:end:{session_button_key(session_id)}",
+                )
+            )
+        keyboard.append(controls)
 
         return InlineKeyboardMarkup(keyboard)
 

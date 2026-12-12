@@ -71,7 +71,8 @@ class TestPathDedupeKey:
 
         assert path_dedupe_key(root, str(root / "alpha")) is None
         assert path_dedupe_key(root, "") is None
-        assert path_dedupe_key(root, ".") is None
+        assert path_dedupe_key(root, ".") == path_dedupe_key(root, "alpha/..")
+        assert path_dedupe_key(root, ".") is not None
         assert path_dedupe_key(root, "..") is None
         assert path_dedupe_key(root, "../outside") is None
 

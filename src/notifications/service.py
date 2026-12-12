@@ -12,8 +12,11 @@ commits can repeat that chunk on recovery.
 
 import asyncio
 import json
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import List, Optional, Union
+from weakref import WeakValueDictionary
 
 import structlog
 from telegram import Bot
@@ -100,6 +103,12 @@ class NotificationService:
         self.db_manager = db_manager
         self._send_queue: asyncio.Queue[AgentResponseEvent] = asyncio.Queue()
         self._last_send_per_chat: dict[int, float] = {}
+        self._chat_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self._active_sends = asyncio.Semaphore(4)
+        self._sqlite_retries: dict[
+            tuple[str, int], tuple[float, AgentResponseEvent]
+        ] = {}
+        self._accepted: dict[tuple[str, int], int] = {}
         self._running = False
         self._sender_task: Optional[asyncio.Task[None]] = None
         self._retry_task: Optional[asyncio.Task[None]] = None
@@ -222,6 +231,7 @@ class NotificationService:
             rows = await cursor.fetchall()
             await conn.commit()
         for row in rows:
+            self._sqlite_retries.pop((row["event_id"], row["chat_id"]), None)
             await self._send_queue.put(
                 AgentResponseEvent(
                     id=row["event_id"],
@@ -240,24 +250,20 @@ class NotificationService:
                 await self._requeue_pending(only_due=True)
             except Exception:
                 logger.exception("Failed to recover pending notifications")
+            now = asyncio.get_running_loop().time()
+            for key, (due_at, event) in list(self._sqlite_retries.items()):
+                if due_at <= now:
+                    self._sqlite_retries.pop(key, None)
+                    await self._send_queue.put(event)
 
     async def _process_send_queue(self) -> None:
         """Process queued messages with rate limiting."""
-        while self._running:
-            try:
-                event = await asyncio.wait_for(self._send_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                break
+        delivered = deferred = failed = 0
 
-            if event is _SHUTDOWN:
-                break
-            # Never let one bad delivery kill the worker — that would stall all
-            # future notifications (they would queue forever). TelegramError is
-            # already handled inside _rate_limited_send; this guards anything else.
+        async def send(event: AgentResponseEvent, draining: bool) -> None:
+            nonlocal delivered, deferred, failed
             try:
-                await self._deliver(event)
+                outcomes = await self._deliver(event)
             except asyncio.CancelledError:
                 self._log_interrupted_delivery(event)
                 raise
@@ -267,30 +273,29 @@ class NotificationService:
                     error=redact_secrets(str(e)),
                     event_id=getattr(event, "id", None),
                 )
+                outcomes = ["failed"]
+            if draining:
+                delivered += outcomes.count("delivered")
+                deferred += outcomes.count("deferred")
+                failed += outcomes.count("failed")
 
-        # Graceful drain: deliver messages still queued at shutdown. The
-        # in-flight send above always completes (the worker is never cancelled
-        # mid-send).
-        drained = 0
-        while not self._send_queue.empty():
-            event = self._send_queue.get_nowait()
-            if event is _SHUTDOWN:
-                continue
-            try:
-                await self._deliver(event)
-            except asyncio.CancelledError:
-                self._log_interrupted_delivery(event)
-                raise
-            except Exception as e:
-                logger.error(
-                    "Notification delivery failed during drain",
-                    error=redact_secrets(str(e)),
-                    event_id=getattr(event, "id", None),
-                )
-            else:
-                drained += 1
-        if drained:
-            logger.info("Drained queued notifications on shutdown", count=drained)
+        async with asyncio.TaskGroup() as deliveries:
+            while self._running:
+                event = await self._send_queue.get()
+                if event is _SHUTDOWN:
+                    break
+                deliveries.create_task(send(event, draining=not self._running))
+            while not self._send_queue.empty():
+                event = self._send_queue.get_nowait()
+                if event is not _SHUTDOWN:
+                    deliveries.create_task(send(event, draining=True))
+        if delivered or deferred or failed:
+            logger.info(
+                "Drained queued notifications on shutdown",
+                delivered=delivered,
+                deferred=deferred,
+                failed=failed,
+            )
 
     def _log_interrupted_delivery(self, event: AgentResponseEvent) -> None:
         logger.error(
@@ -300,7 +305,7 @@ class NotificationService:
             retained=bool(self.db_manager),
         )
 
-    async def _deliver(self, event: AgentResponseEvent) -> None:
+    async def _deliver(self, event: AgentResponseEvent) -> list[str]:
         """Send one event to all its resolved chats with rate limiting."""
         chat_ids = self._resolve_chat_ids(event)
         if not chat_ids:
@@ -314,9 +319,33 @@ class NotificationService:
                 source=event.source,
                 originating_event=event.originating_event_id,
             )
-            return
-        for chat_id in chat_ids:
-            await self._rate_limited_send(chat_id, event)
+            return ["failed"]
+
+        async def send_chat(chat_id: int) -> str:
+            lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+            async with lock:
+                try:
+                    return await self._rate_limited_send(chat_id, event)
+                except sqlite3.Error:
+                    self._retry_after_sqlite_error(event, chat_id)
+                    return "deferred"
+
+        return await asyncio.gather(
+            *(send_chat(chat_id) for chat_id in dict.fromkeys(chat_ids))
+        )
+
+    def _retry_after_sqlite_error(
+        self, event: AgentResponseEvent, chat_id: int
+    ) -> None:
+        self._sqlite_retries[event.id, chat_id] = (
+            asyncio.get_running_loop().time() + RETRY_SWEEP_INTERVAL_SECONDS,
+            replace(event, chat_id=chat_id),
+        )
+        logger.exception(
+            "Notification outbox temporarily unavailable",
+            event_id=event.id,
+            chat_id=chat_id,
+        )
 
     def _resolve_chat_ids(self, event: AgentResponseEvent) -> List[int]:
         """Determine which chats to send to."""
@@ -324,7 +353,7 @@ class NotificationService:
             return [event.chat_id]
         return list(self.default_chat_ids)
 
-    async def _rate_limited_send(self, chat_id: int, event: AgentResponseEvent) -> None:
+    async def _rate_limited_send(self, chat_id: int, event: AgentResponseEvent) -> str:
         """Send message with per-chat rate limiting."""
         loop = asyncio.get_running_loop()
         now = loop.time()
@@ -338,6 +367,7 @@ class NotificationService:
         # webhook + scheduled responses), then split (Telegram limit: 4096 chars).
         text = redact_secrets(event.text)
         chunks = self._split_message(text)
+        key = event.id, chat_id
         chunk_index = 0
         if self.db_manager:
             async with self.db_manager.get_connection() as conn:
@@ -349,34 +379,39 @@ class NotificationService:
                 pending = await cursor.fetchone()
             if pending is None:
                 # An already-queued duplicate may reach us after completion.
-                return
+                self._accepted.pop(key, None)
+                return "already_delivered"
             chunks = json.loads(pending["chunks"])
-            chunk_index = pending["next_chunk"]
+            chunk_index = max(pending["next_chunk"], self._accepted.get(key, 0))
 
         try:
             for chunk_index in range(chunk_index, len(chunks)):
                 await self._send_chunk(chat_id, chunks[chunk_index], event)
                 self._last_send_per_chat[chat_id] = loop.time()
                 if self.db_manager:
-                    async with self.db_manager.get_connection() as conn:
-                        if chunk_index + 1 == len(chunks):
-                            await conn.execute(
-                                "DELETE FROM notification_outbox "
-                                "WHERE event_id = ? AND chat_id = ?",
-                                (event.id, chat_id),
-                            )
-                        else:
+                    self._accepted[key] = chunk_index + 1
+                    if chunk_index + 1 < len(chunks):
+                        async with self.db_manager.get_connection() as conn:
                             await conn.execute(
                                 "UPDATE notification_outbox SET next_chunk = ?, "
                                 "last_error = NULL WHERE event_id = ? AND chat_id = ?",
                                 (chunk_index + 1, event.id, chat_id),
                             )
-                        await conn.commit()
+                            await conn.commit()
+                        self._accepted.pop(key, None)
 
                 # Rate limit between chunks too — but not after the final one.
                 if chunk_index < len(chunks) - 1:
                     await asyncio.sleep(SEND_INTERVAL_SECONDS)
 
+            if self.db_manager:
+                async with self.db_manager.get_connection() as conn:
+                    await conn.execute(
+                        "DELETE FROM notification_outbox WHERE event_id = ? AND chat_id = ?",
+                        key,
+                    )
+                    await conn.commit()
+                self._accepted.pop(key, None)
             logger.info(
                 "Notification sent",
                 chat_id=chat_id,
@@ -384,6 +419,7 @@ class NotificationService:
                 chunks=len(chunks),
                 originating_event=event.originating_event_id,
             )
+            return "delivered"
         except (TelegramError, ValueError) as e:
             retry_at = None
             if not isinstance(e, (BadRequest, Forbidden, ValueError)):
@@ -391,13 +427,26 @@ class NotificationService:
                     datetime.now(UTC) + timedelta(seconds=DELIVERY_RETRY_SECONDS)
                 ).isoformat()
             if self.db_manager:
-                async with self.db_manager.get_connection() as conn:
-                    await conn.execute(
-                        "UPDATE notification_outbox SET retry_at = ?, last_error = ? "
-                        "WHERE event_id = ? AND chat_id = ?",
-                        (retry_at, redact_secrets(str(e))[:1000], event.id, chat_id),
-                    )
-                    await conn.commit()
+                try:
+                    async with self.db_manager.get_connection() as conn:
+                        await conn.execute(
+                            "UPDATE notification_outbox SET retry_at = ?, last_error = ? "
+                            "WHERE event_id = ? AND chat_id = ?",
+                            (
+                                retry_at,
+                                redact_secrets(str(e))[:1000],
+                                event.id,
+                                chat_id,
+                            ),
+                        )
+                        await conn.commit()
+                except sqlite3.Error:
+                    if retry_at is not None:
+                        self._retry_after_sqlite_error(event, chat_id)
+                    else:
+                        logger.exception(
+                            "Could not save permanent notification failure"
+                        )
             logger.error(
                 "Failed to send notification",
                 chat_id=chat_id,
@@ -410,6 +459,7 @@ class NotificationService:
                 retained=bool(self.db_manager),
                 retry_at=retry_at if self.db_manager else None,
             )
+            return "deferred" if self.db_manager and retry_at is not None else "failed"
 
     async def _send_chunk(
         self, chat_id: int, chunk: str, event: AgentResponseEvent
@@ -421,11 +471,12 @@ class NotificationService:
             raise ValueError(f"Unsupported parse_mode: {event.parse_mode!r}") from None
         for attempt in range(MAX_SEND_ATTEMPTS):
             try:
-                await self.bot.send_message(
-                    chat_id=chat_id,
-                    text=chunk,
-                    parse_mode=parse_mode,
-                )
+                async with self._active_sends:
+                    await self.bot.send_message(
+                        chat_id=chat_id,
+                        text=chunk,
+                        parse_mode=parse_mode,
+                    )
                 return
             except (BadRequest, Forbidden):
                 raise

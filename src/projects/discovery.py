@@ -6,14 +6,16 @@ and adds them automatically.
 
 import os
 import re
+import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import structlog
 import yaml
 
-from .registry import canonical_path_key, load_project_registry
+from .registry import canonical_path_key, load_project_registry, resolve_project_path
 
 logger = structlog.get_logger()
 
@@ -74,22 +76,10 @@ def path_dedupe_key(approved_root: Path, rel_path: str) -> Optional[str]:
     that already exist, and on Linux ``Foo`` and ``foo`` are genuinely two
     different directories.
 
-    Returns ``None`` for paths that must never be registered: absolute paths
-    and anything resolving to (or outside of) ``approved_root``.
+    Returns ``None`` for paths outside the registry's approved directory.
     """
-    raw = rel_path.strip().replace("\\", "/")
-    if not raw:
-        return None
-
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        return None
-
-    resolved = (approved_root / candidate).resolve()
-    if resolved == approved_root:
-        return None
     try:
-        resolved.relative_to(approved_root)
+        _, resolved = resolve_project_path(approved_root, rel_path)
     except ValueError:
         return None
 
@@ -154,9 +144,38 @@ def display_name(dir_name: str) -> str:
     return dir_name
 
 
+def read_registry_bytes(config_path: Path) -> Optional[bytes]:
+    try:
+        return config_path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _registry_write_lock(config_path: Path) -> Iterator[None]:
+    lock_path = config_path.with_name(f".{config_path.name}.sync-lock")
+    # Keep a stable lock file: unlinking it allows different processes to
+    # hold locks on different files. The OS releases locks on process exit.
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"{config_path} is being updated; retry the sync") from exc
+        yield
+
+
 def write_yaml_atomic(
     config_path: Path,
     payload: Dict[str, Any],
+    original: Optional[bytes],
     validate: Optional[Callable[[Path], None]] = None,
 ) -> None:
     """Dump ``payload`` to ``config_path`` atomically.
@@ -170,9 +189,10 @@ def write_yaml_atomic(
     The temp name is unique rather than a fixed ``.tmp`` suffix: the bot's
     auto-discovery and scripts/sync_projects_yaml.py both rewrite this file, and
     a shared temp path would let one process replace the config with the other's
-    half-written dump. Concurrent runs still resolve last-writer-wins, but each
-    written config is a complete one.
+    half-written dump. Both writers take the same lock when comparing the
+    original contents and replacing the file.
     """
+    config_path = config_path.resolve()
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
@@ -194,7 +214,12 @@ def write_yaml_atomic(
             )
         if validate is not None:
             validate(tmp_path)
-        os.replace(tmp_path, config_path)
+        with _registry_write_lock(config_path):
+            if read_registry_bytes(config_path) != original:
+                raise ValueError(
+                    f"{config_path} changed during sync; retry with a fresh scan"
+                )
+            os.replace(tmp_path, config_path)
     finally:
         # A failed dump or a rejected candidate would otherwise leave a
         # truncated temp file next to projects.yaml, one per failed run.
@@ -222,15 +247,12 @@ def discover_new_projects(
     approved_root = approved_directory.resolve()
 
     # Load current config
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            raise ValueError(f"{config_path} must contain a YAML mapping")
-    else:
+    original = read_registry_bytes(config_path)
+    data = yaml.safe_load(original or b"")
+    if data is None:
         data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{config_path} must contain a YAML mapping")
 
     # ``or []`` and not a ``get`` default: a file with a bare ``projects:`` key
     # parses to None, which the default never covers, and the extend() below
@@ -331,7 +353,7 @@ def discover_new_projects(
     def _validate(candidate: Path) -> None:
         load_project_registry(candidate, approved_root)
 
-    write_yaml_atomic(config_path, data, validate=_validate)
+    write_yaml_atomic(config_path, data, original, validate=_validate)
 
     logger.info(
         "New projects discovered and added to config",

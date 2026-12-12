@@ -47,6 +47,7 @@ class TestAgentHandler:
         """Webhook events are processed through Claude."""
         mock_response = MagicMock()
         mock_response.content = "Analysis complete"
+        mock_response.is_error = mock_response.interrupted = False
         mock_claude.run_command.return_value = mock_response
 
         published: list = []
@@ -84,6 +85,7 @@ class TestAgentHandler:
         """Scheduled events invoke Claude with the job's prompt."""
         mock_response = MagicMock()
         mock_response.content = "Standup summary"
+        mock_response.is_error = mock_response.interrupted = False
         mock_claude.run_command.return_value = mock_response
 
         published: list = []

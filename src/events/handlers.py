@@ -13,8 +13,9 @@ import structlog
 
 from ..agents.router import AgentRouter
 from ..bot.utils.claude_run import run_claude_for_user
-from ..bot.utils.html_format import markdown_to_telegram_html
+from ..bot.utils.html_format import escape_html, markdown_to_telegram_html
 from ..claude.facade import ClaudeIntegration
+from ..config.settings import Settings
 from ..storage.database import DatabaseManager
 from ..utils.constants import AUTOMATION_USER_ID
 from .bus import Event, EventBus
@@ -23,6 +24,7 @@ from .types import (
     AgentResponseEvent,
     ScheduledEvent,
     WebhookEvent,
+    webhook_inflight,
 )
 
 logger = structlog.get_logger()
@@ -119,8 +121,13 @@ class AgentHandler:
 
     async def _run_webhook(self, event: WebhookEvent) -> None:
         """Execute the webhook prompt through Claude (runs as a background task)."""
-        prompt = self._build_webhook_prompt(event)
+        try:
+            await self._process_webhook(event)
+        finally:
+            webhook_inflight(self.event_bus).discard(event.delivery_id)
 
+    async def _process_webhook(self, event: WebhookEvent) -> None:
+        prompt = self._build_webhook_prompt(event)
         try:
             async with self._semaphore:
                 response, budget_error = await self._run_agent(
@@ -137,9 +144,13 @@ class AgentHandler:
                     event_id=event.id,
                     reason=budget_error,
                 )
-                await self._mark_webhook_processed(event.delivery_id)
+                await self._mark_webhook_processed(
+                    event.delivery_id, stamp=event.attempt_stamp
+                )
                 return
 
+            if response is not None and (response.is_error or response.interrupted):
+                raise RuntimeError(response.error_type or "Agent run did not finish")
             if response is not None and response.content:
                 # We don't know which chat to send to from a webhook alone.
                 # The notification service needs configured target chats.
@@ -158,7 +169,9 @@ class AgentHandler:
             # be noise. Suppress it; the run is still recorded as processed below.
             # The run completed (even with empty output): mark done so the retry
             # sweep does not replay a successful delivery.
-            await self._mark_webhook_processed(event.delivery_id)
+            await self._mark_webhook_processed(
+                event.delivery_id, stamp=event.attempt_stamp
+            )
         except Exception as exc:
             logger.exception(
                 "Agent execution failed for webhook event",
@@ -166,7 +179,10 @@ class AgentHandler:
                 event_id=event.id,
             )
             attempts, dead = await self._mark_webhook_failed(
-                event.delivery_id, str(exc), attempt_recorded=event.attempt_recorded
+                event.delivery_id,
+                str(exc),
+                attempt_recorded=event.attempt_recorded,
+                stamp=event.attempt_stamp,
             )
             # Notify only when retries are exhausted (dead-letter) or when there
             # is no persistence to retry from — otherwise the retry sweep will
@@ -228,65 +244,44 @@ class AgentHandler:
                     working_directory=working_dir,
                 )
             if budget_error:
-                logger.warning(
-                    "Scheduled agent run refused by budget",
-                    job_id=event.job_id,
-                    reason=budget_error,
-                )
-                for chat_id in event.target_chat_ids or [0]:
-                    await self.event_bus.publish(
-                        AgentResponseEvent(
-                            chat_id=chat_id,
-                            text=markdown_to_telegram_html(
-                                f"⚠️ Scheduled job `{event.job_name}` skipped: "
-                                f"{budget_error}"
-                            ),
-                            originating_event_id=event.id,
-                        )
-                    )
-                return
-
-            if response is not None and response.content:
+                text = f"⚠️ Skipped: {escape_html(budget_error)}"
+            elif response is None:
+                text = "⚠️ Failed: no response from the agent."
+            elif response.is_error or response.interrupted:
+                reason = "Interrupted" if response.interrupted else "Failed"
+                if response.error_type:
+                    reason += f": {escape_html(response.error_type)}"
+                text = f"⚠️ {reason}"
+                if response.content:
+                    text += "\n\n<b>Partial output</b>\n"
+                    text += markdown_to_telegram_html(response.content)
+            elif response.content:
                 text = markdown_to_telegram_html(response.content)
-                targets = event.target_chat_ids or [0]
-                for chat_id in targets:
-                    await self.event_bus.publish(
-                        AgentResponseEvent(
-                            chat_id=chat_id,
-                            text=text,
-                            originating_event_id=event.id,
-                        )
-                    )
             elif event.target_chat_ids:
-                # Explicit targets expect feedback even when output is empty.
-                empty_text = markdown_to_telegram_html(
-                    f"ℹ️ Scheduled job `{event.job_name}` produced no output."
-                )
-                for chat_id in event.target_chat_ids:
-                    await self.event_bus.publish(
-                        AgentResponseEvent(
-                            chat_id=chat_id,
-                            text=empty_text,
-                            originating_event_id=event.id,
-                        )
-                    )
+                text = "ℹ️ The job produced no output."
+            else:
+                return
         except Exception:
             logger.exception(
                 "Agent execution failed for scheduled event",
                 job_id=event.job_id,
                 event_id=event.id,
             )
-            fail_text = markdown_to_telegram_html(
-                f"⚠️ Scheduled job `{event.job_name}` failed."
-            )
-            for chat_id in event.target_chat_ids or [0]:
-                await self.event_bus.publish(
-                    AgentResponseEvent(
-                        chat_id=chat_id,
-                        text=fail_text,
-                        originating_event_id=event.id,
-                    )
+            text = "⚠️ Failed while running the scheduled job."
+
+        title = escape_html(event.job_name)
+        job_id = (
+            f" · <code>{escape_html(event.job_id[:8])}</code>" if event.job_id else ""
+        )
+        fired_at = event.timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        for chat_id in event.target_chat_ids or [0]:
+            await self.event_bus.publish(
+                AgentResponseEvent(
+                    chat_id=chat_id,
+                    text=f"<b>Scheduled job {title}</b>{job_id} · {fired_at}\n\n{text}",
+                    originating_event_id=event.id,
                 )
+            )
 
     async def _run_agent(
         self,
@@ -306,6 +301,21 @@ class AgentHandler:
         Returns ``(response, budget_error)``; ``budget_error`` is set only when
         the automation budget refused the run.
         """
+        config = getattr(self.claude, "config", None)
+        cost_cap = 0.0
+        if isinstance(config, Settings):
+            provider = config.automation_agent
+            if provider == "claude":
+                cost_cap = config.claude_max_cost_per_request
+            else:
+                highest_price = max(
+                    config.codex_input_cost_per_million or 0,
+                    config.codex_cached_input_cost_per_million or 0,
+                    config.codex_output_cost_per_million or 0,
+                )
+                cost_cap = (
+                    config.codex_max_tokens_per_request * highest_price / 1_000_000
+                )
         return await run_claude_for_user(
             run=lambda: self.claude.run_command(
                 prompt=prompt,
@@ -319,6 +329,8 @@ class AgentHandler:
             user_id=self.default_user_id,
             rate_limiter=self.rate_limiter,
             storage=self.storage,
+            estimated_cost=cost_cap,
+            allow_partial_budget=cost_cap > 0,
         )
 
     def _is_within_default(self, candidate: Path) -> bool:
@@ -336,7 +348,9 @@ class AgentHandler:
         except (ValueError, OSError):
             return False
 
-    async def _mark_webhook_processed(self, delivery_id: str) -> None:
+    async def _mark_webhook_processed(
+        self, delivery_id: str, *, stamp: Optional[str] = None
+    ) -> None:
         """Mark a webhook delivery as processed after a successful agent run.
 
         The row is inserted with ``processed=0`` on receipt; this flips it to 1
@@ -348,8 +362,9 @@ class AgentHandler:
         try:
             async with self.db_manager.get_connection() as conn:
                 await conn.execute(
-                    "UPDATE webhook_events SET processed=1 WHERE delivery_id=?",
-                    (delivery_id,),
+                    "UPDATE webhook_events SET processed=1, last_error=NULL "
+                    "WHERE delivery_id=? AND processed=0 AND last_attempt_at IS ?",
+                    (delivery_id, stamp),
                 )
                 await conn.commit()
         except Exception:
@@ -358,7 +373,12 @@ class AgentHandler:
             )
 
     async def _mark_webhook_failed(
-        self, delivery_id: str, error: str, *, attempt_recorded: bool = False
+        self,
+        delivery_id: str,
+        error: str,
+        *,
+        attempt_recorded: bool = False,
+        stamp: Optional[str] = None,
     ) -> tuple[int, bool]:
         """Record a failed webhook run; dead-letter it when retries run out.
 
@@ -378,9 +398,16 @@ class AgentHandler:
                 # a stale count between a separate UPDATE and SELECT.
                 cursor = await conn.execute(
                     "UPDATE webhook_events SET attempts = COALESCE(attempts, 0) + ?, "
-                    "last_error = ?, last_attempt_at = ? WHERE delivery_id = ? "
+                    "last_error = ?, last_attempt_at = ? "
+                    "WHERE delivery_id = ? AND processed = 0 AND last_attempt_at IS ? "
                     "RETURNING attempts",
-                    (0 if attempt_recorded else 1, error[:1000], now, delivery_id),
+                    (
+                        0 if attempt_recorded else 1,
+                        error[:1000],
+                        now,
+                        delivery_id,
+                        stamp,
+                    ),
                 )
                 row = await cursor.fetchone()
                 attempts = int(row[0]) if row else 0
@@ -390,8 +417,8 @@ class AgentHandler:
                     # flip only ever applies once the threshold is durably met.
                     await conn.execute(
                         "UPDATE webhook_events SET processed = 2 "
-                        "WHERE delivery_id = ? AND attempts >= ?",
-                        (delivery_id, MAX_WEBHOOK_ATTEMPTS),
+                        "WHERE delivery_id = ? AND processed=0 AND last_attempt_at=?",
+                        (delivery_id, now),
                     )
                 await conn.commit()
                 return attempts, dead
@@ -401,7 +428,42 @@ class AgentHandler:
 
     def _build_webhook_prompt(self, event: WebhookEvent) -> str:
         """Build a Claude prompt from a webhook event."""
-        payload_summary = self._summarize_payload(event.payload)
+        summary_payload = event.payload
+        if event.provider == "github":
+            payload = event.payload
+            summary_payload = {}
+            for key in (
+                "action",
+                "ref",
+                "number",
+                "repository",
+                "pull_request",
+                "issue",
+                "release",
+            ):
+                value = payload.get(key)
+                if isinstance(value, dict):
+                    keys = ("full_name", "title", "name", "state", "html_url")
+                    summary_payload[key] = {
+                        field: value[field] for field in keys if field in value
+                    }
+                elif value is not None:
+                    summary_payload[key] = value
+            commits = payload.get("commits")
+            if isinstance(commits, list):
+                summary_payload["commit_messages"] = "\n".join(
+                    str(item.get("message", "")).split("\n", 1)[0][:120]
+                    for item in commits[:5]
+                    if isinstance(item, dict)
+                )
+            summary_payload.update(
+                {
+                    key: value
+                    for key, value in payload.items()
+                    if key not in summary_payload
+                }
+            )
+        payload_summary = self._summarize_payload(summary_payload)
 
         return (
             f"A {event.provider} webhook event occurred.\n"

@@ -39,9 +39,7 @@ async def test_diff_accepts_file_in_relative_repo(
     relative_repo: Path, tmp_path: Path
 ) -> None:
     git = _git(tmp_path)
-    assert await git.get_diff(relative_repo, file_path="src/a.py") == (
-        "No changes to show"
-    )
+    assert await git.get_diff(relative_repo, file_path="src/a.py") == ("")
 
 
 async def test_file_outside_repo_still_rejected(

@@ -5,8 +5,6 @@ from typing import Any, Callable, Dict
 
 import structlog
 
-from ...security.rate_limiter import COST_LIMIT_MESSAGE_PREFIX
-
 logger = structlog.get_logger()
 
 # Words that mark a prompt as a heavier run. Anchored at the start of a word
@@ -23,10 +21,8 @@ async def rate_limit_middleware(
     """Throttle requests before processing messages.
 
     This middleware handles **request throttling only** — it consumes one
-    token from the user's bucket per update and rejects the update if the
-    user's cost budget is already too low to absorb the projected spend. It
-    does **not** charge money: an update may never reach Claude (free command,
-    callback, plain ack), so billing it would exhaust the budget for free.
+    token from the user's bucket per update. Commands, callbacks and prompts
+    share that bucket.
 
     The cost budget is spent by the Claude run itself, which takes an explicit
     hold via ``RateLimiter.reserve_cost`` and must release it in a ``finally``
@@ -81,41 +77,22 @@ async def rate_limit_middleware(
         # Don't block on missing rate limiter - this could be a config issue
         return await handler(event, data)
 
-    # Projected (not charged) cost, used only to reject an update that could
-    # not fit in the remaining budget even in the best case.
-    estimated_cost = estimate_message_cost(event)
-
-    # Throttle: one bucket token per update, plus a budget headroom check.
-    allowed, message = await rate_limiter.check_rate_limit(
-        user_id=user_id, cost=estimated_cost, tokens=1  # One token per message
-    )
+    allowed, message = await rate_limiter.check_rate_limit(user_id=user_id, tokens=1)
 
     if not allowed:
         logger.warning(
             "Rate limit exceeded",
             user_id=user_id,
             username=username,
-            estimated_cost=estimated_cost,
             message=message,
         )
 
-        # Log rate limit violation with the real measurement. check_rate_limit
-        # only returns (bool, message); infer which limit tripped from the
-        # message's shared prefix constant and pull the matching numbers from
-        # get_user_status.
         if audit_logger:
             status = rate_limiter.get_user_status(user_id)
-            if message and message.startswith(COST_LIMIT_MESSAGE_PREFIX):
-                limit_type = "cost"
-                cost_usage = status["cost_usage"]
-                current_usage = float(cost_usage["current"])
-                limit_value = float(cost_usage["limit"])
-            else:
-                limit_type = "request"
-                bucket = status["request_bucket"]
-                # Request "usage" = tokens consumed out of capacity.
-                current_usage = float(bucket["capacity"]) - float(bucket["tokens"])
-                limit_value = float(bucket["capacity"])
+            limit_type = "request"
+            bucket = status["request_bucket"]
+            current_usage = float(bucket["capacity"]) - float(bucket["tokens"])
+            limit_value = float(bucket["capacity"])
             await audit_logger.log_rate_limit_exceeded(
                 user_id=user_id,
                 limit_type=limit_type,
@@ -133,7 +110,6 @@ async def rate_limit_middleware(
         "Rate limit check passed",
         user_id=user_id,
         username=username,
-        estimated_cost=estimated_cost,
     )
 
     # Continue to handler

@@ -151,6 +151,7 @@ class Settings(BaseSettings):
     )
     claude_max_cost_per_request: float = Field(
         DEFAULT_CLAUDE_MAX_COST_PER_REQUEST,
+        gt=0,
         description="Max cost per individual request (SDK budget cap)",
     )
     automation_max_cost_per_day: float = Field(
@@ -259,10 +260,10 @@ class Settings(BaseSettings):
         DEFAULT_DATABASE_URL, description="Database connection URL"
     )
     session_timeout_hours: int = Field(
-        DEFAULT_SESSION_TIMEOUT_HOURS, description="Session timeout"
+        DEFAULT_SESSION_TIMEOUT_HOURS, gt=0, description="Session timeout"
     )
     max_sessions_per_user: int = Field(
-        DEFAULT_MAX_SESSIONS_PER_USER, description="Max concurrent sessions"
+        DEFAULT_MAX_SESSIONS_PER_USER, gt=0, description="Max concurrent sessions"
     )
     data_retention_days: int = Field(
         90,
@@ -290,6 +291,10 @@ class Settings(BaseSettings):
     voice_provider: Literal["mistral", "openai"] = Field(
         "mistral",
         description="Voice transcription provider: 'mistral' or 'openai'",
+    )
+    voice_review_transcription: bool = Field(
+        False,
+        description="Ask for confirmation or corrections before running a voice prompt",
     )
     mistral_api_key: Optional[SecretStr] = Field(
         None, description="Mistral API key for voice transcription"

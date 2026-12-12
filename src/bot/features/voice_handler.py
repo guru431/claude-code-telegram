@@ -9,6 +9,8 @@ from telegram import Voice
 
 from src.config.settings import Settings
 
+from ...agents.requests import decision_handler
+
 logger = structlog.get_logger(__name__)
 
 
@@ -19,6 +21,22 @@ class ProcessedVoice:
     prompt: str
     transcription: str
     duration: int
+
+
+async def reviewed_voice_prompt(
+    result: ProcessedVoice, caption: Optional[str], review: bool
+) -> Optional[str]:
+    if not review:
+        return result.prompt
+    ask = decision_handler.get()
+    if ask is None:
+        return None
+    decision = await ask("voice_review", {"transcription": result.transcription})
+    text = decision.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    label = caption or "Voice message transcription:"
+    return f"{label}\n\n{text}"
 
 
 class VoiceHandler:

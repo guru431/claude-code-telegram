@@ -28,6 +28,7 @@ from src.projects.discovery import (  # noqa: E402
     display_name,
     iter_project_dirs,
     path_dedupe_key,
+    read_registry_bytes,
 )
 from src.projects.discovery import slugify as slug_from_path  # noqa: E402
 from src.projects.discovery import (  # noqa: E402
@@ -61,18 +62,20 @@ def _unique(candidate: str, taken: set[str], suffix: str = "-{n}") -> str:
     return value
 
 
-def sync(config_path: Path, approved_dir: Path, prune: bool = False) -> bool:
+def sync(
+    config_path: Path, approved_dir: Path, prune: bool = False, *, dry_run: bool = False
+) -> bool:
     """Sync projects.yaml with filesystem. Returns True if changes were made."""
     approved_root = approved_dir.resolve()
 
     # Load existing config
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        existing = data.get("projects", []) or []
-    else:
+    original = read_registry_bytes(config_path)
+    data = yaml.safe_load(original or b"")
+    if data is None:
         data = {}
-        existing = []
+    if not isinstance(data, dict):
+        raise ValueError(f"{config_path} must contain a YAML mapping")
+    existing = data.get("projects", []) or []
 
     # Index existing entries by canonical directory identity, NOT by the raw
     # path string. The same directory can be spelled 'alpha', './alpha' or
@@ -87,12 +90,9 @@ def sync(config_path: Path, approved_dir: Path, prune: bool = False) -> bool:
         if not isinstance(entry, dict):
             raise ValueError(f"Project entry at index {idx} must be an object")
         p = str(entry.get("path", "")).strip()
-        if not p:
-            continue
         key = path_dedupe_key(approved_root, p)
         if key is None:
-            print(f"Dropping unusable project path: {p}", file=sys.stderr)
-            continue
+            raise ValueError(f"Unusable project path in registry: {p!r}")
         if key in by_key:
             print(f"Dropping duplicate project path: {p}", file=sys.stderr)
             continue
@@ -187,23 +187,36 @@ def sync(config_path: Path, approved_dir: Path, prune: bool = False) -> bool:
     added = new_paths - old_paths
     removed = old_paths - new_paths
 
-    if added:
-        print(f"Added: {', '.join(sorted(added))}")
-    if removed:
-        print(f"Removed: {', '.join(sorted(removed))}")
-
     # Write the normalized fields over each entry instead of the bare
     # normalized dict, and keep the other top-level keys: auto-discovery writes
     # the loaded data back as is, so dropping hand-added fields here made the
     # two writers of this file undo each other.
     payload = {**data, "projects": [{**e, **_normalize(e)} for e in new_projects]}
-    _write_config(config_path, payload, approved_dir)
+    if dry_run:
+        for entry in new_projects:
+            if entry["path"] in added:
+                print(
+                    f"Add {entry['name']} ({entry['path']}): discovered Git working tree"
+                )
+        for path in sorted(removed):
+            print(f"Remove {path}: directory unavailable and --prune requested")
+        if not (added or removed):
+            print("Normalize duplicate registry entries")
+        return False
 
+    _write_config(config_path, payload, approved_dir, original)
+
+    if added:
+        print(f"Added: {', '.join(sorted(added))}")
+    if removed:
+        print(f"Removed: {', '.join(sorted(removed))}")
     print(f"Updated {config_path} ({len(new_projects)} projects)")
     return True
 
 
-def _write_config(config_path: Path, payload: dict, approved_dir: Path) -> None:
+def _write_config(
+    config_path: Path, payload: dict, approved_dir: Path, original: bytes | None
+) -> None:
     """Validate the candidate config, then replace the file atomically.
 
     The candidate is first written to a sibling temp file and loaded through the
@@ -220,7 +233,7 @@ def _write_config(config_path: Path, payload: dict, approved_dir: Path) -> None:
     def _validate(candidate: Path) -> None:
         load_project_registry(candidate, approved_dir)
 
-    write_yaml_atomic(config_path, payload, validate=_validate)
+    write_yaml_atomic(config_path, payload, original, validate=_validate)
 
 
 def main() -> None:
@@ -231,22 +244,27 @@ def main() -> None:
         help="Also remove entries whose directory no longer exists on disk "
         "(off by default: projects.yaml is not tracked in git)",
     )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Show the proposed changes"
+    )
     args = parser.parse_args()
 
     # Resolve paths
     script_dir = Path(__file__).resolve().parent
     project_root = script_dir.parent
-    config_path = project_root / "config" / "projects.yaml"
-
-    approved_dir_env = os.getenv("APPROVED_DIRECTORY", "")
-    if not approved_dir_env:
-        # Try to read from .env
-        env_file = project_root / ".env"
-        if env_file.exists():
-            approved_dir_env = (
-                dotenv_values(env_file, encoding="utf-8-sig").get("APPROVED_DIRECTORY")
-                or ""
-            )
+    env_file = project_root / ".env"
+    dotenv = dotenv_values(env_file, encoding="utf-8-sig") if env_file.exists() else {}
+    configured_path = os.environ.get(
+        "PROJECTS_CONFIG_PATH", dotenv.get("PROJECTS_CONFIG_PATH") or ""
+    ).strip()
+    config_path = (
+        Path(configured_path)
+        if configured_path
+        else project_root / "config" / "projects.yaml"
+    )
+    approved_dir_env = os.environ.get(
+        "APPROVED_DIRECTORY", dotenv.get("APPROVED_DIRECTORY") or ""
+    ).strip()
 
     if not approved_dir_env:
         print("ERROR: APPROVED_DIRECTORY not set", file=sys.stderr)
@@ -261,8 +279,10 @@ def main() -> None:
 
     print(f"Scanning: {approved_dir}")
     try:
-        changed = sync(config_path, approved_dir, prune=args.prune)
-    except ValueError as e:
+        changed = sync(
+            config_path, approved_dir, prune=args.prune, dry_run=args.dry_run
+        )
+    except (ValueError, OSError, yaml.YAMLError) as e:
         # Refuse to rewrite the file from a config we could not parse.
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)

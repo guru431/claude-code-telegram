@@ -20,6 +20,8 @@ from typing import Any, Awaitable, Callable, Optional, Tuple
 
 import structlog
 
+from ...agents.requests import run_cost_limit
+
 logger = structlog.get_logger()
 
 
@@ -62,6 +64,7 @@ async def run_claude_for_user(
     rate_limiter: Any = None,
     storage: Any = None,
     estimated_cost: float = 0.0,
+    allow_partial_budget: bool = False,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Run Claude on the user's behalf with budget accounting and persistence.
 
@@ -74,14 +77,23 @@ async def run_claude_for_user(
     already renders them; the hold is released either way.
     """
     reservation_id: Optional[str] = None
+    limit = None
     if rate_limiter is not None:
-        reservation_id, reserve_error = await rate_limiter.reserve_cost(
-            user_id, estimated_cost
-        )
+        if allow_partial_budget:
+            reservation_id, reserve_error = await rate_limiter.reserve_cost(
+                user_id, estimated_cost, allow_partial=True
+            )
+            if reservation_id:
+                limit = rate_limiter.reserved_amount(reservation_id)
+        else:
+            reservation_id, reserve_error = await rate_limiter.reserve_cost(
+                user_id, estimated_cost
+            )
         if reserve_error:
             return None, reserve_error
 
     actual_cost = 0.0
+    budget_token = run_cost_limit.set(limit)
     try:
         response = await run()
         if response is not None:
@@ -92,6 +104,7 @@ async def run_claude_for_user(
             await persist_interaction(storage, user_id, prompt, response)
         return response, None
     finally:
+        run_cost_limit.reset(budget_token)
         # Always release the hold: success, soft error, exception and cancel
         # alike. An unsettled hold blocks the user's budget until it is swept.
         # A run that raised settles at 0 and that is accepted, not overlooked:

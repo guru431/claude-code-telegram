@@ -67,7 +67,9 @@ async def test_text_cancels_progress_edit_before_deleting_message(tmp_path, run_
 
 
 def _claude_response() -> SimpleNamespace:
-    return SimpleNamespace(session_id="s-1", cost=0.0, content="done", is_error=False)
+    return SimpleNamespace(
+        session_id="s-1", cost=0.0, content="done", is_error=False, interrupted=False
+    )
 
 
 def _make_update(events: list) -> MagicMock:
@@ -123,7 +125,11 @@ def _replies(events: list) -> list:
 def _photo_features() -> MagicMock:
     image_handler = MagicMock()
     image_handler.process_image = AsyncMock(
-        return_value=SimpleNamespace(prompt="describe this image")
+        return_value=SimpleNamespace(
+            prompt="describe this image",
+            base64_data="YWJj",
+            metadata={"format": "jpeg"},
+        )
     )
     features = MagicMock()
     features.get_image_handler.return_value = image_handler

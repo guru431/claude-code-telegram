@@ -291,6 +291,7 @@ class Storage:
             "messages_purged": 0,
             "tool_usage_purged": 0,
             "webhook_events_purged": 0,
+            "pending_webhook_events_purged": 0,
             "audit_log_purged": 0,
         }
 
@@ -301,9 +302,10 @@ class Storage:
                 result["tool_usage_purged"],
                 result["messages_purged"],
             ) = await self._purge_messages_and_tool_usage(days)
-            result["webhook_events_purged"] = (
-                await self.webhooks.purge_old_webhook_events(days)
-            )
+            (
+                result["webhook_events_purged"],
+                result["pending_webhook_events_purged"],
+            ) = await self.webhooks.purge_webhook_events_with_counts(days)
 
         if audit_days > 0:
             result["audit_log_purged"] = await self.audit.purge_old_audit_log(

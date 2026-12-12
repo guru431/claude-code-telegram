@@ -12,6 +12,9 @@ run_user_id: ContextVar[Optional[int]] = ContextVar("agent_run_user_id", default
 run_token_limit: ContextVar[Optional[int]] = ContextVar(
     "agent_run_token_limit", default=None
 )
+run_cost_limit: ContextVar[Optional[float]] = ContextVar(
+    "agent_run_cost_limit", default=None
+)
 preference_directory: ContextVar[Optional[Path]] = ContextVar(
     "agent_preference_directory", default=None
 )

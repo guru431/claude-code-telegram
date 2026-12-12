@@ -31,12 +31,7 @@ This document provides detailed information for developers working on the Claude
    make dev
    ```
 
-4. **Set up pre-commit hooks** (optional but recommended):
-   ```bash
-   poetry run pre-commit install
-   ```
-
-5. **Create configuration file**:
+4. **Create configuration file**:
    ```bash
    cp .env.example .env
    # Edit .env with your development settings
@@ -46,22 +41,17 @@ This document provides detailed information for developers working on the Claude
 
 ### Daily Development
 
-1. **Activate the Poetry environment**:
-   ```bash
-   poetry shell
-   ```
-
-2. **Run tests continuously during development**:
+1. **Run tests continuously during development**:
    ```bash
    make test
    ```
 
-3. **Format code before committing**:
+2. **Format code before committing**:
    ```bash
    make format
    ```
 
-4. **Check code quality**:
+3. **Check code quality**:
    ```bash
    make lint
    ```
@@ -72,7 +62,8 @@ This document provides detailed information for developers working on the Claude
 make help          # Show all available commands
 make install       # Install production dependencies only
 make dev           # Install all dependencies including dev tools
-make test          # Run full test suite with coverage
+make test          # Run the fast suite
+poetry run pytest --cov=src --cov-report=term-missing
 make lint          # Run all code quality checks
 make format        # Auto-format all code
 make clean         # Clean up generated files
@@ -273,7 +264,7 @@ We aim for >80% test coverage. Current coverage:
 - **Environment-specific overrides** (development/testing/production)
 - **Feature flags system** for dynamic functionality control
 - **Cross-field validation** with proper error messages
-- **Type-safe configuration** with full mypy compliance
+- **Typed configuration** checked with mypy
 - **Computed properties** for derived values
 - **Configuration loader** with environment detection
 - **Test utilities** for easy test configuration

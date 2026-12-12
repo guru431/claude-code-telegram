@@ -1,5 +1,6 @@
 """Claude Code session management."""
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -132,6 +133,7 @@ class SessionManager:
         self.config = config
         self.storage = storage
         self.active_sessions: Dict[str, ClaudeSession] = {}
+        self._save_lock = asyncio.Lock()
 
     async def get_or_create_session(
         self,
@@ -180,29 +182,17 @@ class SessionManager:
                     requesting_user=user_id,
                 )
                 session_id = None
-            elif not session.is_expired(self.config.session_timeout_hours):
+            elif self._can_resume(session, project_path):
                 logger.debug("Using active session", session_id=session_id)
                 return session
 
         # Try to load from storage (filtered by user_id)
         if session_id:
             session = await self.storage.load_session(session_id, user_id)
-            if session and not session.is_expired(self.config.session_timeout_hours):
+            if session and self._can_resume(session, project_path):
                 self.active_sessions[session_id] = session
                 logger.info("Loaded session from storage", session_id=session_id)
                 return session
-
-        # Check user session limit
-        user_sessions = await self._get_user_sessions(user_id)
-        if len(user_sessions) >= self.config.max_sessions_per_user:
-            # Remove oldest session
-            oldest = min(user_sessions, key=lambda s: s.last_used)
-            await self.remove_session(oldest.session_id)
-            logger.info(
-                "Removed oldest session due to limit",
-                removed_session_id=oldest.session_id,
-                user_id=user_id,
-            )
 
         # An id the bot never recorded belongs to a session Claude Code started
         # outside the bot (VS Code, the CLI), which auto-resume and the
@@ -245,6 +235,12 @@ class SessionManager:
 
         return new_session
 
+    def _can_resume(self, session: ClaudeSession, project_path: Path) -> bool:
+        return (
+            not session.is_expired(self.config.session_timeout_hours)
+            and session.project_path.resolve() == project_path.resolve()
+        )
+
     async def update_session(
         self, session: ClaudeSession, response: ClaudeResponse
     ) -> None:
@@ -278,8 +274,23 @@ class SessionManager:
 
         # Persist to storage and track as active
         if session.session_id:
-            self.active_sessions[session.session_id] = session
-            await self.storage.save_session(session)
+            async with self._save_lock:
+                was_active = session.session_id in self.active_sessions
+                await self.storage.save_session(session)
+                self.active_sessions[session.session_id] = session
+                if not was_active:
+                    sessions = await self._get_user_sessions(session.user_id)
+                    excess = len(sessions) - self.config.max_sessions_per_user
+                    if excess > 0:
+                        others = (
+                            item
+                            for item in sessions
+                            if item.session_id != session.session_id
+                        )
+                        for oldest in sorted(others, key=lambda item: item.last_used)[
+                            :excess
+                        ]:
+                            await self.remove_session(oldest.session_id)
 
         logger.debug(
             "Session updated",

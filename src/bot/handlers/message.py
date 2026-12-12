@@ -5,7 +5,7 @@ import re
 from typing import TYPE_CHECKING, Optional
 
 import structlog
-from telegram import Document, InputMediaPhoto, Update
+from telegram import Document, Update
 from telegram.ext import ContextTypes
 
 from ...claude.exceptions import (
@@ -22,16 +22,14 @@ from ...security.rate_limiter import RateLimiter
 from ...security.secret_patterns import redact_secrets
 from ...security.validators import SecurityValidator
 from ..features.file_handler import FileTooLargeError
+from ..features.image_handler import photo_prompt
+from ..features.voice_handler import reviewed_voice_prompt
 from ..middleware.rate_limit import estimate_message_cost
+from ..utils.answer_file import add_answer_file
 from ..utils.claude_run import persist_interaction
 from ..utils.html_format import escape_html, html_to_plain_text
-from ..utils.image_extractor import (
-    MAX_IMAGES_PER_RESPONSE,
-    ImageAttachment,
-    should_send_as_photo,
-    validate_image_path,
-)
-from ..utils.session_control import remember_run_session
+from ..utils.image_extractor import collect_response_images, send_response_images
+from ..utils.session_control import remember_run_session, remember_run_timeout
 from ..utils.upload_limits import exceeds_upload_limit
 
 if TYPE_CHECKING:
@@ -209,6 +207,8 @@ def _format_error_message(error: Exception | str) -> str:
             "The session was kept; send a follow-up to continue, "
             "or ask the administrator to review the token limits."
         )
+    if "this codex session is unavailable" in error_lower:
+        return "This Codex session is unavailable. Use /new to start a new session."
 
     if "usage limit reached" in error_lower or "usage limit" in error_lower:
         return error_str  # Already user-friendly
@@ -358,7 +358,7 @@ async def _send_formatted_messages(
             await update.message.reply_text(
                 message.text,
                 parse_mode=message.parse_mode,
-                reply_markup=message.reply_markup,
+                reply_markup=message.file_markup or message.reply_markup,
                 reply_to_message_id=(update.message.message_id if i == 0 else None),
             )
             if i < len(formatted_messages) - 1:
@@ -376,7 +376,7 @@ async def _send_formatted_messages(
                         if message.parse_mode
                         else message.text
                     ),
-                    reply_markup=message.reply_markup,
+                    reply_markup=message.file_markup or message.reply_markup,
                     reply_to_message_id=(update.message.message_id if i == 0 else None),
                 )
             except Exception as plain_err:
@@ -516,7 +516,9 @@ async def handle_text_message(
         force_new = bool(context.user_data.get("force_new_session"))
 
         # MCP image collection via stream intercept
-        mcp_images: list[ImageAttachment] = []
+        mcp_images, collect_images = collect_response_images(
+            settings.file_tool_boundary(current_dir)
+        )
 
         # Throttle progress edits to at most once per 2s (mirrors the agentic
         # orchestrator) — unthrottled edits hit Telegram rate limits.
@@ -533,28 +535,7 @@ async def handle_text_message(
 
         # Enhanced stream updates handler with progress tracking
         async def stream_handler(update_obj):
-            # Intercept send_image_to_user MCP tool calls.
-            # The SDK namespaces MCP tools as "mcp__<server>__<tool>".
-            if update_obj.tool_calls:
-                for tc in update_obj.tool_calls:
-                    tc_name = tc.get("name", "")
-                    if tc_name == "send_image_to_user" or tc_name.endswith(
-                        "__send_image_to_user"
-                    ):
-                        tc_input = tc.get("input", {})
-                        file_path = tc_input.get("file_path", "")
-                        caption = tc_input.get("caption", "")
-                        img = validate_image_path(
-                            file_path,
-                            settings.file_tool_boundary(current_dir),
-                            caption,
-                        )
-                        # Cap as the agentic path does: an unbounded stream of
-                        # send_image_to_user calls would otherwise turn into an
-                        # unbounded series of Telegram uploads.
-                        if img and len(mcp_images) < MAX_IMAGES_PER_RESPONSE:
-                            mcp_images.append(img)
-
+            collect_images(update_obj)
             now = asyncio.get_running_loop().time()
             if now - last_edit[0] < 2.0:
                 return
@@ -626,12 +607,13 @@ async def handle_text_message(
                 formatter = ResponseFormatter(settings)
                 # Redact secrets before the response leaves the bot — tool
                 # OUTPUT (e.g. a printenv dump) can land here.
-                formatted_messages = formatter.format_claude_response(
-                    redact_secrets(claude_response.content or "")
-                )
+                response_content = redact_secrets(claude_response.content or "")
+                formatted_messages = formatter.format_claude_response(response_content)
+                add_answer_file(context, update, formatted_messages, response_content)
 
         except Exception as e:
             logger.error("Claude integration failed", error=str(e), user_id=user_id)
+            remember_run_timeout(context, e)
             from ..utils.formatting import FormattedMessage
 
             formatted_messages = [
@@ -653,100 +635,27 @@ async def handle_text_message(
         except Exception as delete_error:
             logger.debug("Failed to delete progress message", error=str(delete_error))
 
-        # Use MCP-collected images (from send_image_to_user tool calls)
-        images: list[ImageAttachment] = mcp_images
-
-        # Try to combine text + images when response fits in a caption
         caption_sent = False
-        if images and len(formatted_messages) == 1:
+        if (
+            mcp_images
+            and len(formatted_messages) == 1
+            and not formatted_messages[0].reply_markup
+            and not formatted_messages[0].file_markup
+        ):
             msg = formatted_messages[0]
-            if msg.text and len(msg.text) <= 1024:
-                photos = [i for i in images if should_send_as_photo(i.path)]
-                documents = [i for i in images if not should_send_as_photo(i.path)]
-                if photos and not documents:
-                    try:
-                        if len(photos) == 1:
-                            # Read the image off the event loop; PTB would
-                            # otherwise read the whole body synchronously.
-                            data = await asyncio.to_thread(photos[0].path.read_bytes)
-                            await update.message.reply_photo(
-                                photo=data,
-                                caption=msg.text,
-                                parse_mode=msg.parse_mode,
-                                reply_to_message_id=update.message.message_id,
-                            )
-                            caption_sent = True
-                        else:
-                            media = []
-                            for idx, img in enumerate(photos[:10]):
-                                data = await asyncio.to_thread(img.path.read_bytes)
-                                media.append(
-                                    InputMediaPhoto(
-                                        media=data,
-                                        caption=msg.text if idx == 0 else None,
-                                        parse_mode=(
-                                            msg.parse_mode if idx == 0 else None
-                                        ),
-                                    )
-                                )
-                            await update.message.chat.send_media_group(
-                                media=media,
-                                reply_to_message_id=update.message.message_id,
-                            )
-                            caption_sent = True
-                    except Exception as album_err:
-                        logger.warning(
-                            "Failed to send photo+caption", error=str(album_err)
-                        )
-
+            caption_sent = await send_response_images(
+                update.message,
+                mcp_images,
+                update.message.message_id,
+                msg.text,
+                msg.parse_mode,
+            )
+        else:
+            await send_response_images(
+                update.message, mcp_images, update.message.message_id
+            )
         if not caption_sent:
-            # Send formatted responses (may be multiple messages)
             await _send_formatted_messages(update, formatted_messages)
-
-            # Send images separately
-            if images:
-                photos = [i for i in images if should_send_as_photo(i.path)]
-                documents = [i for i in images if not should_send_as_photo(i.path)]
-                if photos:
-                    try:
-                        if len(photos) == 1:
-                            # Read the image off the event loop; PTB would
-                            # otherwise read the whole body synchronously.
-                            data = await asyncio.to_thread(photos[0].path.read_bytes)
-                            await update.message.reply_photo(
-                                photo=data,
-                                reply_to_message_id=update.message.message_id,
-                            )
-                        else:
-                            media = []
-                            for img in photos[:10]:
-                                data = await asyncio.to_thread(img.path.read_bytes)
-                                media.append(InputMediaPhoto(media=data))
-                            await update.message.chat.send_media_group(
-                                media=media,
-                                reply_to_message_id=update.message.message_id,
-                            )
-                    except Exception as album_err:
-                        logger.warning(
-                            "Failed to send photo album", error=str(album_err)
-                        )
-                for img in documents:
-                    try:
-                        # Read the file off the event loop before handing the
-                        # bytes to PTB.
-                        data = await asyncio.to_thread(img.path.read_bytes)
-                        await update.message.reply_document(
-                            document=data,
-                            filename=img.path.name,
-                            reply_to_message_id=update.message.message_id,
-                        )
-                        await asyncio.sleep(0.5)
-                    except Exception as doc_err:
-                        logger.warning(
-                            "Failed to send document image",
-                            path=str(img.path),
-                            error=str(doc_err),
-                        )
 
         # Update session info
         context.user_data["last_message"] = update.message.text
@@ -778,7 +687,9 @@ async def handle_text_message(
                     if suggestions:
                         # Create keyboard with suggestions
                         suggestion_keyboard = (
-                            conversation_enhancer.create_follow_up_keyboard(suggestions)
+                            conversation_enhancer.create_follow_up_keyboard(
+                                suggestions, claude_response.session_id
+                            )
                         )
 
                         # Persist the hash->text mapping so the followup
@@ -824,7 +735,9 @@ async def handle_text_message(
                     user_id=user_id,
                     command="text_message",
                     args=[update.message.text[:100]],  # First 100 chars
-                    success=True,
+                    success=claude_response is not None
+                    and not claude_response.is_error
+                    and not claude_response.interrupted,
                 )
             except Exception as audit_err:
                 logger.warning(
@@ -1088,12 +1001,16 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         # Process with Claude
         try:
+            images, on_stream = collect_response_images(
+                settings.file_tool_boundary(current_dir)
+            )
             claude_response = await claude_integration.run_command(
                 prompt=prompt,
                 working_directory=current_dir,
                 user_id=user_id,
                 session_id=session_id,
                 force_new=force_new,
+                on_stream=on_stream,
             )
 
             remember_run_session(context, claude_response, force_new)
@@ -1130,6 +1047,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             # which raised inside the handler, swallowed the original error and
             # surfaced as the generic "Error processing file".
             await _send_formatted_messages(update, formatted_messages)
+            await send_response_images(
+                update.message, images, update.message.message_id
+            )
 
             try:
                 await claude_progress_msg.delete()
@@ -1141,12 +1061,17 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             # Log successful file processing (only after responses are sent —
             # a Claude failure must not be audited as a success).
             await _audit_file_access(
-                audit_logger, user_id, document, "upload_processed", success=True
+                audit_logger,
+                user_id,
+                document,
+                "upload_processed",
+                success=not claude_response.is_error,
             )
 
         except Exception as e:
             # The progress message may already be gone (deleted above); fall
             # back to a fresh reply so the error still reaches the user.
+            remember_run_timeout(context, e)
             try:
                 await claude_progress_msg.edit_text(
                     _format_error_message(e), parse_mode="HTML"
@@ -1207,13 +1132,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 "📸 Processing image...", parse_mode="HTML"
             )
 
-            # Get the largest photo size
-            photo = update.message.photo[-1]
-
-            # Process image with enhanced handler
-            processed_image = await image_handler.process_image(
-                photo, update.message.caption
-            )
+            prompt, attachments = await photo_prompt(image_handler, update.message)
 
             # Delete progress message
             await progress_msg.delete()
@@ -1259,12 +1178,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
             # Process with Claude
             try:
+                images, on_stream = collect_response_images(
+                    settings.file_tool_boundary(current_dir)
+                )
                 claude_response = await claude_integration.run_command(
-                    prompt=processed_image.prompt,
+                    prompt=prompt,
                     working_directory=current_dir,
                     user_id=user_id,
                     session_id=session_id,
                     force_new=force_new,
+                    on_stream=on_stream,
+                    images=attachments,
                 )
 
                 remember_run_session(context, claude_response, force_new)
@@ -1278,7 +1202,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 await persist_interaction(
                     context.bot_data.get("storage"),
                     user_id,
-                    processed_image.prompt,
+                    prompt,
                     claude_response,
                 )
 
@@ -1304,6 +1228,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 # up front left the except below editing a message that no
                 # longer exists, masking the real error (as in handle_document).
                 await _send_formatted_messages(update, formatted_messages)
+                await send_response_images(
+                    update.message, images, update.message.message_id
+                )
 
                 try:
                     await claude_progress_msg.delete()
@@ -1313,10 +1240,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     )
 
                 await _audit_command(
-                    audit_logger, user_id, "photo", audit_args, success=True
+                    audit_logger,
+                    user_id,
+                    "photo",
+                    audit_args,
+                    success=not claude_response.is_error,
                 )
 
             except Exception as e:
+                remember_run_timeout(context, e)
                 try:
                     await claude_progress_msg.edit_text(
                         _format_error_message(e), parse_mode="HTML"
@@ -1406,6 +1338,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         processed_voice = await voice_handler.process_voice_message(
             voice, update.message.caption
         )
+        prompt = await reviewed_voice_prompt(
+            processed_voice, update.message.caption, settings.voice_review_transcription
+        )
+        if prompt is None:
+            await progress_msg.edit_text("Voice request cancelled or expired.")
+            return
 
         await progress_msg.edit_text(
             "🤖 Processing transcription with Claude...", parse_mode="HTML"
@@ -1442,14 +1380,16 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 return
 
         try:
-            # Keep classic mode aligned with handle_photo: single progress message,
-            # no streaming callback or typing heartbeat.
+            images, on_stream = collect_response_images(
+                settings.file_tool_boundary(current_dir)
+            )
             claude_response = await claude_integration.run_command(
-                prompt=processed_voice.prompt,
+                prompt=prompt,
                 working_directory=current_dir,
                 user_id=user_id,
                 session_id=session_id,
                 force_new=force_new,
+                on_stream=on_stream,
             )
 
             remember_run_session(context, claude_response, force_new)
@@ -1462,7 +1402,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await persist_interaction(
                 context.bot_data.get("storage"),
                 user_id,
-                processed_voice.prompt,
+                prompt,
                 claude_response,
             )
 
@@ -1487,6 +1427,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             # front left the except below editing a message that no longer
             # exists, masking the real error.
             await _send_formatted_messages(update, formatted_messages)
+            await send_response_images(
+                update.message, images, update.message.message_id
+            )
 
             try:
                 await progress_msg.delete()
@@ -1497,10 +1440,15 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             progress_msg = None
 
             await _audit_command(
-                audit_logger, user_id, "voice", audit_args, success=True
+                audit_logger,
+                user_id,
+                "voice",
+                audit_args,
+                success=not claude_response.is_error,
             )
 
         except Exception as e:
+            remember_run_timeout(context, e)
             try:
                 await progress_msg.edit_text(
                     _format_error_message(e), parse_mode="HTML"

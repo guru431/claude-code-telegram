@@ -272,8 +272,16 @@ async def test_webhook_dead_letter_after_max_attempts(tmp_path, migrated_db) -> 
     )
 
     assert await handler._mark_webhook_failed("d1", "boom") == (1, False)
-    assert await handler._mark_webhook_failed("d1", "boom") == (2, False)
-    assert await handler._mark_webhook_failed("d1", "boom") == (3, True)
+    for attempt in (2, 3):
+        async with db.get_connection() as conn:
+            cur = await conn.execute(
+                "SELECT CAST(last_attempt_at AS TEXT) FROM webhook_events WHERE delivery_id='d1'"
+            )
+            (stamp,) = await cur.fetchone()
+        assert await handler._mark_webhook_failed("d1", "boom", stamp=stamp) == (
+            attempt,
+            attempt == 3,
+        )
 
     async with db.get_connection() as conn:
         cur = await conn.execute(
@@ -343,6 +351,8 @@ async def test_retry_sweep_excludes_dead_letter(tmp_path, migrated_db) -> None:
 async def test_orphaned_webhook_claims_exhaust_budget_without_handler(
     tmp_path, migrated_db
 ):
+    from src.events.types import webhook_inflight
+
     storage = Storage(f"sqlite:///{migrated_db(tmp_path / 'orphan.db')}")
     await storage.initialize()
     db = storage.db_manager
@@ -364,6 +374,9 @@ async def test_orphaned_webhook_claims_exhaust_budget_without_handler(
                 == 1
             )
             assert bus.publish.call_args.args[0].attempt_recorded
+            webhook_inflight(
+                bus
+            ).clear()  # Simulate the process losing its in-memory claim.
             async with db.get_connection() as conn:
                 cursor = await conn.execute(
                     "SELECT attempts FROM webhook_events WHERE delivery_id='orphan'"
@@ -390,6 +403,7 @@ async def test_replayed_failure_does_not_double_count_and_inflight_keeps_lease(
     tmp_path, migrated_db
 ):
     from src.events.handlers import AgentHandler
+    from src.events.types import webhook_inflight
 
     storage = Storage(f"sqlite:///{migrated_db(tmp_path / 'claim.db')}")
     await storage.initialize()
@@ -407,18 +421,32 @@ async def test_replayed_failure_does_not_double_count_and_inflight_keeps_lease(
         assert await recover_unprocessed_webhooks(db, bus) == 1
         # Zero backoff does not make a live claim eligible before its grace.
         assert await retry_pending_webhooks(db, bus, base_delay_seconds=0) == 0
+        assert (
+            await retry_pending_webhooks(
+                db, bus, base_delay_seconds=0, in_flight_grace_seconds=0
+            )
+            == 0
+        )
         handler = AgentHandler(
             event_bus=bus,
             claude_integration=AsyncMock(),
             default_working_directory=tmp_path,
             db_manager=db,
         )
+        first_stamp = bus.publish.call_args.args[0].attempt_stamp
         assert await handler._mark_webhook_failed(
-            "claim", "boom", attempt_recorded=True
+            "claim", "boom", attempt_recorded=True, stamp=first_stamp
         ) == (1, False)
+        webhook_inflight(bus).discard("claim")
         assert await retry_pending_webhooks(db, bus, base_delay_seconds=0) == 1
         assert await handler._mark_webhook_failed(
-            "claim", "boom", attempt_recorded=True
+            "claim", "out of date", attempt_recorded=True, stamp=first_stamp
+        ) == (0, False)
+        assert await handler._mark_webhook_failed(
+            "claim",
+            "boom",
+            attempt_recorded=True,
+            stamp=bus.publish.call_args.args[0].attempt_stamp,
         ) == (2, False)
     finally:
         await storage.close()

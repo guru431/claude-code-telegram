@@ -30,6 +30,7 @@ from claude_agent_sdk._errors import MessageParseError
 from claude_agent_sdk._internal.message_parser import parse_message
 from claude_agent_sdk.types import StreamEvent, SystemPromptFile
 
+from ..agents.requests import run_cost_limit
 from ..agents.types import AgentResponse as ClaudeResponse
 from ..agents.types import StreamCallback, StreamUpdate
 from ..config.settings import Settings
@@ -54,10 +55,12 @@ _MAX_INLINE_SYSTEM_PROMPT_CHARS = 16_000
 
 
 def _assistant_text(messages: List[Any]) -> str:
-    """Join the text of every assistant message received so far."""
+    """Join completed messages and any remaining draft blocks."""
     parts: List[str] = []
+    draft: Dict[int, str] = {}
     for msg in messages:
         if isinstance(msg, AssistantMessage):
+            draft.clear()
             msg_content = getattr(msg, "content", [])
             if msg_content and isinstance(msg_content, list):
                 for block in msg_content:
@@ -65,6 +68,22 @@ def _assistant_text(messages: List[Any]) -> str:
                         parts.append(block.text)
             elif msg_content:
                 parts.append(str(msg_content))
+        elif isinstance(msg, StreamEvent):
+            event = msg.event or {}
+            kind = event.get("type")
+            index = event.get("index", 0)
+            if kind == "message_start":
+                parts.extend(draft.values())
+                draft.clear()
+            elif kind == "content_block_start":
+                block = event.get("content_block", {})
+                if block.get("type") == "text":
+                    draft[index] = block.get("text", "")
+            elif kind == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    draft[index] = draft.get(index, "") + delta.get("text", "")
+    parts.extend(draft.values())
     return "\n".join(parts)
 
 
@@ -466,7 +485,8 @@ class ClaudeSDKManager:
             options = ClaudeAgentOptions(
                 max_turns=self.config.claude_max_turns,
                 model=self.config.claude_model or None,
-                max_budget_usd=self.config.claude_max_cost_per_request,
+                max_budget_usd=run_cost_limit.get()
+                or self.config.claude_max_cost_per_request,
                 cwd=str(working_directory),
                 allowed_tools=sdk_allowed_tools,
                 disallowed_tools=sdk_disallowed_tools,
@@ -515,13 +535,20 @@ class ClaudeSDKManager:
             interrupted = False
 
             async def _run_client() -> None:
+                nonlocal interrupted
                 # Use connect(None) + query(prompt) pattern because
                 # can_use_tool requires the prompt as AsyncIterable, not
                 # a plain string. connect(None) uses an empty async
                 # iterable internally, satisfying the requirement.
+                if interrupt_event is not None and interrupt_event.is_set():
+                    interrupted = True
+                    return
                 client = ClaudeSDKClient(options)
                 try:
                     await client.connect()
+                    if interrupt_event is not None and interrupt_event.is_set():
+                        interrupted = True
+                        return
 
                     if images:
                         content_blocks: List[Dict[str, Any]] = []
@@ -585,7 +612,10 @@ class ClaudeSDKManager:
                     ):
                         pass
                 finally:
-                    await client.disconnect()
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        logger.exception("Could not disconnect the Claude SDK client")
 
             # Execute with timeout and retry on transient connection errors.
             max_attempts = max(1, self.config.claude_retry_max_attempts)
@@ -616,7 +646,18 @@ class ClaudeSDKManager:
                         max_attempts=max_attempts,
                         delay_seconds=delay,
                     )
-                    await asyncio.sleep(delay)
+                    if interrupt_event is None:
+                        await asyncio.sleep(delay)
+                    else:
+                        try:
+                            await asyncio.wait_for(
+                                interrupt_event.wait(), timeout=delay
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        if interrupt_event.is_set():
+                            interrupted = True
+                            break
 
                 # Race the client against timeout and optional user interrupt.
                 run_task = asyncio.create_task(_run_client())
@@ -667,6 +708,8 @@ class ClaudeSDKManager:
                         await run_task
                     except asyncio.CancelledError:
                         pass
+                    if messages and isinstance(messages[-1], ResultMessage):
+                        break
                     raise  # timeout — don't retry
                 except CLIConnectionError as exc:
                     # Only retry when NOTHING was received yet. Once any message
@@ -692,6 +735,7 @@ class ClaudeSDKManager:
                 finally:
                     if interrupt_watcher is not None:
                         interrupt_watcher.cancel()
+                        await asyncio.gather(interrupt_watcher, return_exceptions=True)
             else:
                 if last_exc is not None:
                     raise last_exc
@@ -705,8 +749,24 @@ class ClaudeSDKManager:
             error_type: Optional[str] = None
             saw_result_message = False
             reported_turns: Optional[int] = None
+            model = None
+            token_usage: Dict[str, int] = {}
+            current_time = asyncio.get_running_loop().time()
             for message in messages:
-                if isinstance(message, ResultMessage):
+                if isinstance(message, AssistantMessage):
+                    model = getattr(message, "model", None) or model
+                    for block in (
+                        message.content if isinstance(message.content, list) else []
+                    ):
+                        if isinstance(block, ToolUseBlock):
+                            tools_used.append(
+                                {
+                                    "name": block.name,
+                                    "timestamp": current_time,
+                                    "input": block.input,
+                                }
+                            )
+                elif isinstance(message, ResultMessage):
                     saw_result_message = True
                     reported_turns = getattr(message, "num_turns", None)
                     cost = getattr(message, "total_cost_usd", 0.0) or 0.0
@@ -716,22 +776,16 @@ class ClaudeSDKManager:
                     # as success (cost/session would otherwise look clean).
                     is_error = bool(getattr(message, "is_error", False))
                     error_type = getattr(message, "subtype", None)
-                    current_time = asyncio.get_running_loop().time()
-                    for msg in messages:
-                        if isinstance(msg, AssistantMessage):
-                            msg_content = getattr(msg, "content", [])
-                            if msg_content and isinstance(msg_content, list):
-                                for block in msg_content:
-                                    if isinstance(block, ToolUseBlock):
-                                        tools_used.append(
-                                            {
-                                                "name": getattr(
-                                                    block, "name", "unknown"
-                                                ),
-                                                "timestamp": current_time,
-                                                "input": getattr(block, "input", {}),
-                                            }
-                                        )
+                    usage = getattr(message, "usage", None)
+                    if isinstance(usage, dict):
+                        token_usage = {
+                            key: value
+                            for key, value in usage.items()
+                            if key.endswith("_tokens") and type(value) is int
+                        }
+                    models = getattr(message, "model_usage", None)
+                    if not model and isinstance(models, dict) and len(models) == 1:
+                        model = next(iter(models))
                     break
 
             # Fallback: extract session_id from StreamEvent messages if
@@ -808,6 +862,8 @@ class ClaudeSDKManager:
                 error_type=error_type,
                 tools_used=tools_used,
                 interrupted=interrupted,
+                model=model,
+                token_usage=token_usage,
             )
 
         except asyncio.TimeoutError:

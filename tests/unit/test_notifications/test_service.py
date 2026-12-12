@@ -85,16 +85,23 @@ class TestNotificationService:
         assert "Unsupported parse_mode" in row["last_error"]
         mock_bot.send_message.assert_not_awaited()
 
-    async def test_drain_count_excludes_failed_deliveries(self, service, monkeypatch):
+    async def test_drain_count_excludes_failed_deliveries(
+        self, service, mock_bot, monkeypatch
+    ):
         logger = MagicMock()
         monkeypatch.setattr(service_module, "logger", logger)
         service._running = False
-        service._deliver = AsyncMock(side_effect=[RuntimeError("failed"), None])
-        for text in ("bad", "good"):
-            await service.handle_response(AgentResponseEvent(chat_id=100, text=text))
+        mock_bot.send_message.side_effect = [Forbidden("blocked"), None]
+        for chat_id, text in enumerate(("bad", "good"), start=100):
+            await service.handle_response(
+                AgentResponseEvent(chat_id=chat_id, text=text)
+            )
         await service._process_send_queue()
-        logger.info.assert_called_once_with(
-            "Drained queued notifications on shutdown", count=1
+        logger.info.assert_any_call(
+            "Drained queued notifications on shutdown",
+            delivered=1,
+            deferred=0,
+            failed=1,
         )
 
     async def test_resolve_chat_ids_specific(
@@ -421,12 +428,16 @@ class TestNotificationService:
 
         await service.stop()
 
-        assert log.error.call_count == 2
-        interrupted, timeout = log.error.call_args_list
-        assert interrupted.kwargs["event_id"] == events[0].id
-        assert interrupted.kwargs["retained"] is False
-        assert timeout.kwargs["dropped_queued"] == 2
-        assert timeout.kwargs["dropped_event_ids"] == [event.id for event in events[1:]]
+        interrupted = [
+            call
+            for call in log.error.call_args_list
+            if call.args[0] == "Notification delivery interrupted"
+        ]
+        assert {call.kwargs["event_id"] for call in interrupted} == {
+            event.id for event in events
+        }
+        assert all(not call.kwargs["retained"] for call in interrupted)
+        assert log.error.call_args.kwargs["dropped_queued"] == 0
 
     async def test_ignores_non_response_events(
         self, service: NotificationService

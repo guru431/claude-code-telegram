@@ -34,6 +34,16 @@ def canonical_path_key(path: Union[str, Path]) -> str:
     return text.casefold() if _CASE_INSENSITIVE_FS else text
 
 
+def resolve_project_path(approved_root: Path, value: str) -> tuple[Path, Path]:
+    relative = Path(value.strip().replace("\\", "/"))
+    if not value.strip() or relative.anchor:
+        raise ValueError(f"Project path must be relative: {value}")
+    absolute = (approved_root / relative).resolve()
+    if not absolute.is_relative_to(approved_root):
+        raise ValueError(f"Project path outside approved directory: {value}")
+    return relative, absolute
+
+
 def parse_enabled(value: object, context: str) -> bool:
     """Parse an ``enabled`` flag strictly.
 
@@ -69,6 +79,7 @@ class ProjectDefinition:
     relative_path: Path
     absolute_path: Path
     enabled: bool = True
+    available: bool = True
 
 
 class ProjectRegistry:
@@ -85,7 +96,7 @@ class ProjectRegistry:
 
     def list_enabled(self) -> List[ProjectDefinition]:
         """Return enabled projects only."""
-        return [p for p in self._projects if p.enabled]
+        return [p for p in self._projects if p.enabled and p.available]
 
     def get_by_slug(self, slug: str) -> Optional[ProjectDefinition]:
         """Get project by slug."""
@@ -133,27 +144,17 @@ def load_project_registry(
         if not rel_path_raw:
             raise ValueError(f"Project '{slug}' is missing 'path'")
 
-        rel_path = Path(rel_path_raw)
-        if rel_path.is_absolute():
-            raise ValueError(f"Project '{slug}' path must be relative: {rel_path_raw}")
-
-        absolute_path = (approved_root / rel_path).resolve()
-
+        rel_path, absolute_path = resolve_project_path(approved_root, rel_path_raw)
         try:
-            absolute_path.relative_to(approved_root)
-        except ValueError as e:
-            raise ValueError(
-                f"Project '{slug}' path outside approved " f"directory: {rel_path_raw}"
-            ) from e
-
-        if not absolute_path.exists() or not absolute_path.is_dir():
+            available = absolute_path.is_dir()
+        except OSError:
+            available = False
+        if not available:
             logger.warning(
-                "Project path does not exist or is not a directory, "
-                "skipping stale project",
+                "Project directory unavailable",
                 slug=slug,
                 path=str(absolute_path),
             )
-            continue
 
         abs_path_key = canonical_path_key(absolute_path)
         if slug in seen_slugs:
@@ -174,6 +175,7 @@ def load_project_registry(
                 relative_path=rel_path,
                 absolute_path=absolute_path,
                 enabled=enabled,
+                available=available,
             )
         )
 

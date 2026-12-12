@@ -321,7 +321,7 @@ class TestSyncWritesLoadableConfig:
         assert len(slugs) == len(set(slugs))
         load_project_registry(config, approved)
 
-    def test_absolute_path_entry_is_dropped(
+    def test_invalid_absolute_path_refuses_registry_rewrite(
         self, approved: Path, tmp_path: Path
     ) -> None:
         config = tmp_path / "projects.yaml"
@@ -337,7 +337,7 @@ class TestSyncWritesLoadableConfig:
             ],
         )
 
-        sync(config, approved)
-
-        assert not any(Path(p).is_absolute() for p in _paths(config))
-        load_project_registry(config, approved)
+        original = config.read_bytes()
+        with pytest.raises(ValueError, match="Unusable project path"):
+            sync(config, approved)
+        assert config.read_bytes() == original

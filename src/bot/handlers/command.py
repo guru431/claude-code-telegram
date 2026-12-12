@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import signal
 import sys
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ import structlog
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from ...agents.storage import session_provider
 from ...claude.facade import ClaudeIntegration
 from ...config.settings import Settings
 from ...exceptions import SecurityError
@@ -24,11 +26,25 @@ from ...storage.models import SessionModel
 from ..features.git_integration import GitError
 from ..middleware.rate_limit import estimate_message_cost
 from ..utils.claude_run import run_claude_for_user
-from ..utils.html_format import escape_html
-from ..utils.session_control import terminate_user_session
+from ..utils.html_format import escape_html, split_telegram_html
+from ..utils.navigation import directory_button, listing_pages
+from ..utils.session_control import (
+    export_keyboard,
+    session_button_key,
+    short_session_id,
+    terminate_user_session,
+)
 from ..utils.upload_limits import format_file_size
 
 logger = structlog.get_logger()
+
+
+def command_tail(text: str | None, fields: int = 1) -> str:
+    """Return the raw text after the command and any fixed arguments."""
+    if not isinstance(text, str):
+        return ""
+    prefix = re.match(rf"\s*\S+(?:\s+\S+){{{fields - 1}}}(?:\r\n|\s)", text)
+    return text[prefix.end() :] if prefix else ""
 
 
 def _display_relative_path(current_dir: Path, settings: Settings) -> str:
@@ -206,8 +222,8 @@ FULL_HELP_TEXT = (
     "• Use <code>/new</code> or <code>/end</code> to explicitly clear session context\n"
     "• Sessions persist across bot restarts\n\n"
     "<b>Usage Examples:</b>\n"
-    "• <code>cd myproject</code> - Enter project directory\n"
-    "• <code>ls</code> - See what's in current directory\n"
+    "• <code>/cd myproject</code> - Enter project directory\n"
+    "• <code>/ls</code> - See what's in current directory\n"
     "• <code>Create a simple Python script</code> - Ask Claude to code\n"
     "• Send a file to have Claude review it\n\n"
     "<b>File Operations:</b>\n"
@@ -235,6 +251,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def sync_threads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Synchronize project topics in the configured forum chat."""
+    if update.message is None:
+        return
     settings: Settings = context.bot_data["settings"]
     audit_logger: AuditLogger = context.bot_data.get("audit_logger")
     user_id = update.effective_user.id
@@ -252,8 +270,18 @@ async def sync_threads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
+    args = command_tail(update.message.text).split()
+    preview = args == ["preview"]
+    if args and not preview:
+        await update.message.reply_text("Usage: /sync_threads [preview]")
+        return
     status_msg = await update.message.reply_text(
-        "🔄 <b>Syncing project topics...</b>", parse_mode="HTML"
+        (
+            "🔄 <b>Preparing topic preview...</b>"
+            if preview
+            else "🔄 <b>Syncing project topics...</b>"
+        ),
+        parse_mode="HTML",
     )
 
     if settings.project_threads_mode == "private":
@@ -300,6 +328,22 @@ async def sync_threads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             config_path=settings.projects_config_path,
             approved_directory=settings.approved_directory,
         )
+        if preview:
+            plan = await manager.preview_topics(target_chat_id, registry)
+            lines = "\n".join(f"• {escape_html(line)}" for line in plan)
+            chunks = split_telegram_html(
+                "<b>Project topic preview</b>\n\n"
+                + (lines or "No topic changes planned.")
+                + "\n\n/sync_threads recalculates the plan using the latest registry."
+            )
+            await status_msg.edit_text(chunks[0], parse_mode="HTML")
+            for chunk in chunks[1:]:
+                await update.message.reply_text(chunk, parse_mode="HTML")
+            if audit_logger:
+                await audit_logger.log_command(
+                    user_id, "sync_threads", ["preview"], True
+                )
+            return
         manager.registry = registry
         context.bot_data["project_registry"] = registry
 
@@ -387,6 +431,8 @@ async def new_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /continue command with optional prompt."""
+    if update.message is None or context.user_data is None:
+        return
     user_id = update.effective_user.id
     settings: Settings = context.bot_data["settings"]
     claude_integration: ClaudeIntegration = context.bot_data.get("claude_integration")
@@ -396,7 +442,8 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     # Parse optional prompt from command arguments
     # If no prompt provided, use a default to continue the conversation
-    prompt = " ".join(context.args) if context.args else None
+    raw_prompt = command_tail(update.message.text)
+    prompt = raw_prompt if raw_prompt.strip() else None
     default_prompt = "Please continue where we left off"
 
     current_dir = context.user_data.get(
@@ -511,7 +558,8 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     user_id=user_id,
                     command="continue",
                     args=context.args or [],
-                    success=True,
+                    success=not claude_response.is_error
+                    and not claude_response.interrupted,
                 )
 
         else:
@@ -611,18 +659,7 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         # Format response
         relative_path = _display_relative_path(current_dir, settings)
         if not items:
-            message = f"📂 <code>{relative_path}/</code>\n\n<i>(empty directory)</i>"
-        else:
-            message = f"📂 <code>{relative_path}/</code>\n\n"
-
-            # Limit items shown to prevent message being too long
-            max_items = 50
-            if len(items) > max_items:
-                shown_items = items[:max_items]
-                message += "\n".join(shown_items)
-                message += f"\n\n<i>... and {len(items) - max_items} more items</i>"
-            else:
-                message += "\n".join(items)
+            items = ["<i>(empty directory)</i>"]
 
         # Add navigation buttons if not at root
         keyboard = []
@@ -643,11 +680,12 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ]
         )
 
-        reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
-
-        await update.message.reply_text(
-            message, parse_mode="HTML", reply_markup=reply_markup
-        )
+        for page, _ in listing_pages(
+            f"📂 <code>{relative_path}/</code>", [(item, None) for item in items]
+        ):
+            await update.message.reply_text(
+                page, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard)
+            )
 
         # Log successful command
         if audit_logger:
@@ -774,31 +812,31 @@ async def change_directory(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
             return
 
-        # Update current directory in user data
-        context.user_data["current_directory"] = resolved_path
-
         # Look up existing session for the new directory instead of clearing
         claude_integration: ClaudeIntegration = context.bot_data.get(
             "claude_integration"
         )
         resumed_session_info = ""
+        session_id = None
         if claude_integration:
             existing_session = await claude_integration.find_resumable_session(
                 user_id, resolved_path
             )
             if existing_session:
-                context.user_data["claude_session_id"] = existing_session.session_id
+                session_id = existing_session.session_id
                 resumed_session_info = (
                     f"\n🔄 Resumed session <code>{existing_session.session_id[:8]}...</code> "
                     f"({existing_session.message_count} messages)"
                 )
             else:
                 # No session for this directory - clear the current one
-                context.user_data["claude_session_id"] = None
                 resumed_session_info = (
                     "\n🆕 No existing session. Send a message to start a new one."
                 )
 
+        context.user_data.update(
+            current_directory=resolved_path, claude_session_id=session_id
+        )
         # Send confirmation
         # The directory is already switched above, so a display failure must
         # not turn into an error reply: ``..`` keeps an unresolved
@@ -903,10 +941,10 @@ async def show_projects(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 ]
             )
 
-            await update.message.reply_text(
-                f"📁 <b>Configured Projects</b>\n\n{project_list}",
-                parse_mode="HTML",
-            )
+            for page in split_telegram_html(
+                f"📁 <b>Configured Projects</b>\n\n{project_list}"
+            ):
+                await update.message.reply_text(page, parse_mode="HTML")
             return
 
         # Get directories in approved directory (these are "projects"). The
@@ -929,51 +967,23 @@ async def show_projects(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
 
-        # Create inline keyboard with project buttons. Telegram caps
-        # callback_data at 64 UTF-8 bytes; a multibyte name that overflows
-        # would break the whole reply, so omit its button (the name still
-        # shows in the text list and stays reachable via /cd).
-        keyboard = []
-        for i in range(0, len(projects), 2):
-            row = []
-            for j in range(2):
-                if i + j < len(projects):
-                    project = projects[i + j]
-                    if len(f"cd:{project}".encode("utf-8")) > 64:
-                        continue
-                    row.append(
-                        InlineKeyboardButton(
-                            f"📁 {project}", callback_data=f"cd:{project}"
-                        )
-                    )
-            if row:
-                keyboard.append(row)
-
-        # Add navigation buttons
-        keyboard.append(
-            [
-                InlineKeyboardButton("🏠 Go to Root", callback_data="cd:/"),
-                InlineKeyboardButton(
-                    "🔄 Refresh", callback_data="action:show_projects"
-                ),
-            ]
-        )
-
-        reply_markup = InlineKeyboardMarkup(keyboard)
-
-        # Directory names may legitimately contain <, > or &; unescaped they
-        # make Telegram reject the whole message as malformed HTML.
-        project_list = "\n".join(
-            [f"• <code>{escape_html(project)}/</code>" for project in projects]
-        )
-
-        await update.message.reply_text(
-            f"📁 <b>Available Projects</b>\n\n"
-            f"{project_list}\n\n"
-            f"Click a project below to navigate to it:",
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-        )
+        rows = [
+            (
+                f"• <code>{escape_html(project)}/</code>",
+                directory_button(project, f"📁 {project}"),
+            )
+            for project in projects
+        ]
+        controls = [
+            InlineKeyboardButton("🏠 Go to Root", callback_data="cd:/"),
+            InlineKeyboardButton("🔄 Refresh", callback_data="action:show_projects"),
+        ]
+        for page, markup in listing_pages(
+            "📁 <b>Available Projects</b>", rows, columns=2, controls=controls
+        ):
+            await update.message.reply_text(
+                page, parse_mode="HTML", reply_markup=markup
+            )
 
     except Exception as e:
         await update.message.reply_text(
@@ -1021,7 +1031,7 @@ async def session_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
             if existing:
                 resumable_info = (
-                    f"🔄 Resumable: <code>{existing.session_id[:8]}...</code> "
+                    f"🔄 Resumable: <code>{escape_html(short_session_id(existing.session_id))}...</code> "
                     f"({existing.message_count} msgs)"
                 )
 
@@ -1030,13 +1040,16 @@ async def session_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "📊 <b>Session Status</b>",
         "",
         f"📂 Directory: <code>{relative_path}/</code>",
-        f"🤖 Claude Session: {'✅ Active' if claude_session_id else '❌ None'}",
+        f"🤖 {session_provider(claude_session_id or '').title()} Session: "
+        f"{'✅ Active' if claude_session_id else '❌ None'}",
         usage_info.rstrip(),
         f"🕐 Last Update: {update.message.date.strftime('%H:%M:%S UTC')}",
     ]
 
     if claude_session_id:
-        status_lines.append(f"🆔 Session ID: <code>{claude_session_id[:8]}...</code>")
+        status_lines.append(
+            f"🆔 Session ID: <code>{escape_html(short_session_id(claude_session_id))}...</code>"
+        )
     elif resumable_info:
         status_lines.append(resumable_info)
         status_lines.append("💡 Session will auto-resume on your next message")
@@ -1061,12 +1074,18 @@ async def session_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             ]
         )
 
-    keyboard.append(
-        [
-            InlineKeyboardButton("📤 Export", callback_data="action:export"),
-            InlineKeyboardButton("🔄 Refresh", callback_data="action:refresh_status"),
-        ]
-    )
+    controls = [
+        InlineKeyboardButton("🔄 Refresh", callback_data="action:refresh_status")
+    ]
+    if claude_session_id:
+        controls.insert(
+            0,
+            InlineKeyboardButton(
+                "📤 Export",
+                callback_data=f"action:export:{session_button_key(claude_session_id)}",
+            ),
+        )
+    keyboard.append(controls)
 
     reply_markup = InlineKeyboardMarkup(keyboard)
 
@@ -1111,24 +1130,12 @@ async def export_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     # Create export format selection keyboard
-    keyboard = [
-        [
-            InlineKeyboardButton("📝 Markdown", callback_data="export:markdown"),
-            InlineKeyboardButton("🌐 HTML", callback_data="export:html"),
-        ],
-        [
-            InlineKeyboardButton("📋 JSON", callback_data="export:json"),
-            InlineKeyboardButton("❌ Cancel", callback_data="export:cancel"),
-        ],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
     await update.message.reply_text(
         "📤 <b>Export Session</b>\n\n"
-        f"Ready to export session: <code>{claude_session_id[:8]}...</code>\n\n"
+        f"Ready to export session: <code>{escape_html(short_session_id(claude_session_id))}...</code>\n\n"
         "<b>Choose export format:</b>",
         parse_mode="HTML",
-        reply_markup=reply_markup,
+        reply_markup=export_keyboard(claude_session_id),
     )
 
 
@@ -1198,6 +1205,8 @@ async def end_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def quick_actions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /actions command to show quick actions."""
+    if context.user_data is None:
+        return
     user_id = update.effective_user.id
     settings: Settings = context.bot_data["settings"]
     features = context.bot_data.get("features")
@@ -1228,6 +1237,21 @@ async def quick_actions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         # Get context-aware actions
         now = datetime.now(timezone.utc)
+        session_id = context.user_data.get("claude_session_id")
+        storage = context.bot_data.get("storage")
+        history = []
+        if session_id and storage:
+            session = await storage.sessions.get_session(session_id)
+            if session and session.user_id == user_id:
+                messages = await storage.messages.get_session_messages(
+                    session_id, limit=10
+                )
+                history = [
+                    {"content": text}
+                    for row in reversed(messages)
+                    for text in (row.prompt, row.response)
+                    if text
+                ]
         actions = await quick_action_manager.get_suggestions(
             session=SessionModel(
                 session_id="",  # ephemeral session for quick actions context
@@ -1235,7 +1259,8 @@ async def quick_actions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 project_path=str(current_dir),
                 created_at=now,
                 last_used=now,
-            )
+            ),
+            recent_messages=history,
         )
 
         if not actions:

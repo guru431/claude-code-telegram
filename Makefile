@@ -13,9 +13,9 @@ help:
 	@echo "  clean         - Clean up generated files"
 	@echo "  run           - Run the bot"
 	@echo "  version       - Show current version"
-	@echo "  bump-patch    - Bump patch version (1.2.0 -> 1.2.1), commit, and tag"
-	@echo "  bump-minor    - Bump minor version (1.2.0 -> 1.3.0), commit, and tag"
-	@echo "  bump-major    - Bump major version (1.2.0 -> 2.0.0), commit, and tag"
+	@echo "  bump-patch    - Bump patch version, commit, tag, and push"
+	@echo "  bump-minor    - Bump minor version, commit, tag, and push"
+	@echo "  bump-major    - Bump major version, commit, tag, and push"
 	@echo "  release       - Push current version tag to trigger release workflow"
 	@echo "  run-remote    - Start bot in tmux on remote Mac (unlocks keychain)"
 	@echo "  remote-attach - Attach to running bot tmux session"
@@ -84,27 +84,13 @@ remote-stop:  ## Stop the bot tmux session
 version:  ## Show current version
 	@poetry version -s
 
-bump-patch:  ## Bump patch version, commit, and tag
-	poetry version patch && \
-	NEW_VERSION=$$(poetry version -s) && \
-	git add pyproject.toml && \
-	git commit -m "release: v$$NEW_VERSION" && \
-	git tag "v$$NEW_VERSION" && \
-	git push && git push origin "v$$NEW_VERSION" && \
-	echo "Released v$$NEW_VERSION. Tag pushed — release workflow will run on GitHub."
-
-bump-minor:  ## Bump minor version, commit, and tag
-	poetry version minor && \
-	NEW_VERSION=$$(poetry version -s) && \
-	git add pyproject.toml && \
-	git commit -m "release: v$$NEW_VERSION" && \
-	git tag "v$$NEW_VERSION" && \
-	git push && git push origin "v$$NEW_VERSION" && \
-	echo "Released v$$NEW_VERSION. Tag pushed — release workflow will run on GitHub."
-
-bump-major:  ## Bump major version, commit, and tag
-	poetry version major && \
-	NEW_VERSION=$$(poetry version -s) && \
+bump-patch bump-minor bump-major:
+	NEW_VERSION=$$(poetry version "$(@:bump-%=%)" --dry-run --short) && \
+	if git show-ref --verify --quiet "refs/tags/v$$NEW_VERSION"; then \
+		echo "Tag v$$NEW_VERSION already exists. Reconcile the package version with the existing release before bumping." >&2; \
+		exit 1; \
+	fi && \
+	poetry version "$$NEW_VERSION" && \
 	git add pyproject.toml && \
 	git commit -m "release: v$$NEW_VERSION" && \
 	git tag "v$$NEW_VERSION" && \

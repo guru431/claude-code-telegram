@@ -296,6 +296,16 @@ When `ENABLE_PROJECT_THREADS=true`:
 - `PROJECT_THREADS_MODE=group`:
   - behavior remains forum-topic based using `PROJECT_THREADS_CHAT_ID`.
 
+Use `/sync_threads preview` to see which saved topics would be created, reopened,
+renamed, or closed. The preview reads the configured registry and current
+bindings. Running `/sync_threads` recalculates the plan with the latest settings.
+Disabled projects and unavailable directories keep their topics. Removing a
+project from the registry closes its topic and preserves the conversation.
+
+Run `python scripts/sync_projects_yaml.py --dry-run` from the checkout to preview
+new registry entries and optional `--prune` removals. The script reads
+`PROJECTS_CONFIG_PATH` from the environment or the checkout's `.env`.
+
 #### Automation Budget
 
 ```bash
@@ -333,20 +343,6 @@ TOOL_PATH_BOUNDARY=approved
 # the file a stronger vector than the CLAUDE.md the same run already wraps as
 # untrusted data. When on, the bot logs the load and the hook names it found.
 TRUST_PROJECT_SETTINGS=false
-```
-
-#### Link Intake
-
-```bash
-# Route messages containing links through an external link-analysis pipeline.
-# All four paths are REQUIRED when enabled — the fetcher lives outside this
-# repository, so there is no portable default and startup fails without them
-# (and if LINK_INTAKE_FETCH_SCRIPT does not exist).
-ENABLE_LINK_INTAKE=false
-LINK_INTAKE_PYTHON=/usr/bin/python3
-LINK_INTAKE_FETCH_SCRIPT=/opt/link-analysis/fetch_source.py
-LINK_INTAKE_WORK_ROOT=/var/lib/link-analysis/incoming
-LINK_INTAKE_REGISTRY=/opt/link-analysis/project-registry.json
 ```
 
 #### Monitoring & Logging

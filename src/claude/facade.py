@@ -12,7 +12,7 @@ import structlog
 from ..agents.types import AgentBackend, StreamCallback
 from ..config.settings import Settings
 from ..projects.registry import canonical_path_key
-from .exceptions import ClaudeProcessError, ClaudeTimeoutError
+from .exceptions import ClaudeProcessError, ClaudeSessionUnavailable, ClaudeTimeoutError
 from .local_sessions import find_latest_local_session
 from .sdk_integration import ClaudeResponse
 from .session import ClaudeSession, SessionManager
@@ -115,6 +115,8 @@ class ClaudeIntegration:
         # If no session_id provided, try to find an existing session for this
         # user+directory combination (auto-resume).
         # Skip auto-resume when force_new is set (e.g. after /new command).
+        if force_new:
+            session_id = None
         if not session_id and not force_new:
             existing_session = await self._find_resumable_session(
                 user_id, working_directory
@@ -154,6 +156,16 @@ class ClaudeIntegration:
                     interrupt_event=interrupt_event,
                     ephemeral=ephemeral,
                 )
+            except ClaudeSessionUnavailable:
+                if claude_session_id:
+                    try:
+                        await self.session_manager.remove_session(claude_session_id)
+                    except Exception:
+                        logger.exception(
+                            "Could not archive unavailable agent session",
+                            session_id=claude_session_id,
+                        )
+                raise
             except Exception as resume_error:
                 # If resume failed *because the session is gone* (expired/missing
                 # on Claude's side), retry as a fresh session. Do NOT restart on
@@ -193,6 +205,8 @@ class ClaudeIntegration:
                     raise
 
             response.ephemeral = ephemeral
+            if is_new and response.is_error and response.error_type != "timeout":
+                return response
             # Update session (assigns real session_id for new sessions)
             await self.session_manager.update_session(session, response)
 

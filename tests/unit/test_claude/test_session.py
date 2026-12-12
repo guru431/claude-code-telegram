@@ -308,16 +308,27 @@ class TestSessionManager:
         # Verify we have 2 sessions
         assert len(await session_manager._get_user_sessions(123)) == 2
 
-        # Creating third session should remove the oldest (session-2)
-        await session_manager.get_or_create_session(
+        # A pending session leaves both existing conversations available.
+        newest = await session_manager.get_or_create_session(
             user_id=123, project_path=Path("/test/project3")
         )
+        assert len(await session_manager._get_user_sessions(123)) == 2
 
-        # After eviction, only session-1 remains persisted
-        # (session-2 evicted, session-3 is new/unsaved so not yet in storage)
+        await session_manager.update_session(
+            newest,
+            ClaudeResponse(
+                content="done",
+                session_id="session-3",
+                cost=0,
+                duration_ms=1,
+                num_turns=1,
+            ),
+        )
         persisted = await session_manager._get_user_sessions(123)
-        assert len(persisted) == 1  # Only session-1 persisted
-        assert persisted[0].session_id == "session-1"
+        assert {session.session_id for session in persisted} == {
+            "session-1",
+            "session-3",
+        }
 
         # session-2 should be gone
         loaded = await session_manager.storage.load_session("session-2", user_id=123)

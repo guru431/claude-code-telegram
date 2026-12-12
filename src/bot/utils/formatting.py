@@ -23,6 +23,7 @@ class FormattedMessage:
     text: str
     parse_mode: str = "HTML"
     reply_markup: Optional[InlineKeyboardMarkup] = None
+    file_markup: Optional[InlineKeyboardMarkup] = None
 
     def __len__(self) -> int:
         """Return length of message text in Telegram's UTF-16 units."""
@@ -206,13 +207,11 @@ class ResponseFormatter:
 
     def _clean_text(self, text: str) -> str:
         """Clean text for Telegram display."""
-        # Remove excessive whitespace
-        text = re.sub(r"\n{3,}", "\n\n", text)
-
-        # Convert markdown to Telegram HTML
         text = markdown_to_telegram_html(text)
-
-        return text.strip()
+        parts = re.split(r"(<pre>.*?</pre>)", text, flags=re.DOTALL)
+        for index in range(0, len(parts), 2):
+            parts[index] = re.sub(r"\n{3,}", "\n\n", parts[index])
+        return "".join(parts).strip()
 
     def _format_code_blocks(self, text: str) -> str:
         """Ensure code blocks are properly formatted for Telegram.

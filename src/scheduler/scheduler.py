@@ -4,8 +4,10 @@ Wraps APScheduler's AsyncIOScheduler and publishes ScheduledEvents
 to the event bus when jobs fire.
 """
 
+import asyncio
 import sqlite3
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -35,6 +37,7 @@ class JobScheduler:
         self.event_bus = event_bus
         self.db_manager = db_manager
         self.default_working_directory = default_working_directory
+        self._removal_lock = asyncio.Lock()
         # misfire_grace_time=1h + coalesce: this bot runs as a Windows Scheduled
         # Task on a workstation that sleeps/resumes. Without this, triggers that
         # fire while busy or after a resume (past the 1s default grace) are
@@ -68,7 +71,7 @@ class JobScheduler:
 
         Args:
             job_name: Human-readable job name.
-            cron_expression: Cron-style schedule (e.g. "0 9 * * 1-5").
+            cron_expression: Cron-style schedule (e.g. "0 9 * * mon-fri").
             prompt: The prompt to send to Claude when the job fires.
             target_chat_ids: Telegram chat IDs to send the response to.
             working_directory: Working directory for Claude execution.
@@ -78,7 +81,7 @@ class JobScheduler:
         Returns:
             The job ID.
         """
-        trigger = CronTrigger.from_crontab(cron_expression)
+        trigger = self._validated_trigger(cron_expression)
         work_dir = working_directory or self.default_working_directory
         job_id = uuid.uuid4().hex
 
@@ -130,20 +133,55 @@ class JobScheduler:
         Returns True only if an active job row was actually deactivated, so the
         caller can tell "removed" apart from "no such job".
         """
-        # Only "no such job" is benign here. Any other failure leaves the job
-        # live in the scheduler, and deactivating its row anyway would hide a
-        # job that keeps firing from /schedule list until the next restart.
-        try:
-            self._scheduler.remove_job(job_id)
-        except JobLookupError:
-            logger.warning("Job not found in scheduler", job_id=job_id)
+        async with self._removal_lock:
+            operation = asyncio.create_task(self._remove_job(job_id))
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                await asyncio.gather(operation, return_exceptions=True)
+                raise
 
-        removed = await self._delete_job(job_id)
+    async def _remove_job(self, job_id: str) -> bool:
+        # Stop local scheduling during the database change. If deactivation
+        # fails, restore the same job, including the next scheduled run.
+        job = self._scheduler.get_job(job_id)
+        timing = (
+            {"next_run_time": job.next_run_time}
+            if job is not None and hasattr(job, "next_run_time")
+            else {}
+        )
+        try:
+            if job is not None:
+                self._scheduler.remove_job(job_id)
+        except JobLookupError:
+            job = None
+        try:
+            removed = await self._delete_job(job_id)
+        except Exception:
+            if job is not None:
+                self._scheduler.add_job(
+                    job.func,
+                    trigger=job.trigger,
+                    id=job.id,
+                    name=job.name,
+                    args=job.args,
+                    kwargs=job.kwargs,
+                    **timing,
+                )
+            raise
         if removed:
             logger.info("Scheduled job removed", job_id=job_id)
         else:
             logger.warning("Scheduled job not found in database", job_id=job_id)
         return removed
+
+    def _validated_trigger(self, expression: str) -> CronTrigger:
+        trigger = CronTrigger.from_crontab(
+            expression, timezone=self._scheduler.timezone
+        )
+        if trigger.get_next_fire_time(None, datetime.now(UTC)) is None:
+            raise ValueError(f"No future run for schedule {expression!r}")
+        return trigger
 
     async def list_jobs(self) -> List[Dict[str, Any]]:
         """List all scheduled jobs from the database."""
@@ -194,7 +232,7 @@ class JobScheduler:
             for row in rows:
                 row_dict = dict(row)
                 try:
-                    trigger = CronTrigger.from_crontab(row_dict["cron_expression"])
+                    trigger = self._validated_trigger(row_dict["cron_expression"])
 
                     # Parse target_chat_ids from stored string. Tolerate junk
                     # in the DB: strip each token and skip non-numeric ones

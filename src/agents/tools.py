@@ -7,11 +7,15 @@ read access in order to start a process.
 """
 
 import asyncio
+import codecs
 import fnmatch
 import json
 import os
 import shutil
+import stat
+import tempfile
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -22,6 +26,19 @@ from ..security.validators import SecurityValidator
 _MAX_FILE_BYTES = 256 * 1024
 _MAX_OUTPUT_CHARS = 12_000
 _SEARCH_SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__"}
+_MAX_SEARCH_BYTES = 8 * 1024 * 1024
+_FILE_WRITE_LOCKS = tuple(Lock() for _ in range(64))
+
+
+def _file_version(path: Path) -> Optional[Tuple[int, int, int, int, int]]:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("File writes require a regular file")
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode
+
 
 # Claude-compatible names and native bridge names identify the same tool.
 _TOOL_NAMES = {
@@ -213,6 +230,7 @@ class ProjectTools:
                     field.get("minimum", 0) <= value <= field.get("maximum", 2**31 - 1)
                 ):
                     raise ValueError(f"Invalid {key}")
+            self._check_interrupted()
             if name == "run_command":
                 output = await self._command(arguments["command"])
             else:
@@ -227,8 +245,15 @@ class ProjectTools:
                 "success": False,
             }
 
+    def _check_interrupted(self) -> None:
+        if self.interrupt_event is not None and self.interrupt_event.is_set():
+            raise ValueError("Run was interrupted")
+
     def _file_operation(self, name: str, arguments: Dict[str, Any]) -> str:
+        self._check_interrupted()
         path = self._path(arguments.get("path") or arguments.get("file_path", ""))
+        if name in {"write_file", "edit_file"}:
+            return self._write_file(path, name, arguments)
         if name == "search_files":
             return self._search(path, arguments)
         if name == "list_directory":
@@ -253,26 +278,11 @@ class ProjectTools:
             if image is None:
                 raise ValueError("Image is unavailable or outside the project")
             return "Image queued for delivery"
-        if name == "write_file":
-            content = arguments["content"]
-            if len(content.encode("utf-8")) > 4 * 1024 * 1024:
-                raise ValueError("File content exceeds 4 MiB")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-            return f"Wrote {path.name}"
         with path.open("rb") as handle:
             raw = handle.read(_MAX_FILE_BYTES + 1)
         if len(raw) > _MAX_FILE_BYTES:
-            raise ValueError("File exceeds 256 KiB; use search_files on a smaller file")
+            raise ValueError("File exceeds 256 KiB; search_files can scan its prefix")
         text = raw.decode("utf-8")
-        if name == "edit_file":
-            if not arguments["old_text"] or text.count(arguments["old_text"]) != 1:
-                raise ValueError("old_text must match exactly once")
-            path.write_text(
-                text.replace(arguments["old_text"], arguments["new_text"], 1),
-                encoding="utf-8",
-            )
-            return f"Edited {path.name}"
         lines = text.splitlines()
         start = arguments.get("start_line", 1)
         if start > len(lines):
@@ -298,6 +308,50 @@ class ProjectTools:
             rows.append(f"[Continue with start_line={end + 1}]")
         return f"{path.name}: lines {start}-{end} of {len(lines)}\n" + "\n".join(rows)
 
+    def _write_file(self, path: Path, name: str, arguments: Dict[str, Any]) -> str:
+        editing = name == "edit_file"
+        lock = _FILE_WRITE_LOCKS[hash(path) % len(_FILE_WRITE_LOCKS)]
+        with lock:
+            self._check_interrupted()
+            if self._path(arguments["path"]) != path:
+                raise ValueError("File path changed; retry the operation")
+            version = _file_version(path)
+            if editing:
+                with path.open("rb") as handle:
+                    raw = handle.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    raise ValueError("File exceeds the 256 KiB edit limit")
+                text = raw.decode("utf-8")
+                old_text = arguments["old_text"]
+                if not old_text or text.count(old_text) != 1:
+                    raise ValueError("old_text must match exactly once")
+                content = text.replace(old_text, arguments["new_text"], 1)
+            else:
+                content = arguments["content"]
+            payload = content.encode("utf-8")
+            if len(payload) > 4 * 1024 * 1024:
+                raise ValueError("File content exceeds 4 MiB")
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                try:
+                    handle.write(payload)
+                    handle.close()
+                    if version is not None:
+                        temporary.chmod(stat.S_IMODE(version[-1]))
+                    if (
+                        self._path(arguments["path"]) != path
+                        or _file_version(path) != version
+                    ):
+                        raise ValueError("File changed during the operation; retry")
+                    self._check_interrupted()
+                    temporary.replace(path)
+                finally:
+                    handle.close()
+                    temporary.unlink(missing_ok=True)
+        return f"{'Edited' if editing else 'Wrote'} {path.name}"
+
     def _search(self, path: Path, arguments: Dict[str, Any]) -> str:
         """Bound traversal, reads and output independently; never execute project code."""
         query = arguments["query"].casefold()
@@ -307,6 +361,7 @@ class ProjectTools:
         limit = arguments.get("max_results", 20)
         rows: List[str] = []
         matches = scanned = visited = total_bytes = output_size = 0
+        incomplete = False
         single_file = path.is_file()
         entries = (
             [(str(path.parent), [], [path.name])]
@@ -335,21 +390,28 @@ class ProjectTools:
                 ):
                     continue
                 scanned += 1
-                if scanned > 500 or total_bytes >= 8 * 1024 * 1024:
+                if scanned > 500 or total_bytes >= _MAX_SEARCH_BYTES:
                     return "\n".join(
                         rows + ["[Search read limit reached; narrow path]"]
                     )
                 try:
                     candidate = self._path(str(Path(directory) / name))
                     with candidate.open("rb") as handle:
-                        raw = handle.read(
-                            min(_MAX_FILE_BYTES + 1, 8 * 1024 * 1024 - total_bytes)
-                        )
+                        budget = min(_MAX_FILE_BYTES, _MAX_SEARCH_BYTES - total_bytes)
+                        raw = handle.read(budget)
+                        partial = os.fstat(handle.fileno()).st_size > len(raw)
                     total_bytes += len(raw)
-                    if len(raw) > _MAX_FILE_BYTES or b"\x00" in raw:
-                        continue
-                    lines = raw.decode("utf-8-sig").splitlines()
-                except (ValueError, OSError):
+                    if b"\x00" in raw:
+                        raise ValueError("File is not UTF-8 text")
+                    incomplete = incomplete or partial
+                    decoder = codecs.getincrementaldecoder("utf-8-sig")()
+                    lines = decoder.decode(raw, final=not partial).splitlines()
+                except (ValueError, OSError) as exc:
+                    if single_file:
+                        raise ValueError(
+                            f"Could not search {path.name}: {exc}"
+                        ) from exc
+                    incomplete = True
                     continue
                 for i, line in enumerate(lines):
                     if query not in line.casefold():
@@ -382,7 +444,13 @@ class ProjectTools:
                     matches += 1
                     if matches >= limit:
                         return "\n".join(rows + ["[Match limit reached]"])
-        return "\n".join(rows) or "No matches in the scanned files."
+        if not rows:
+            rows.append("No matches in the scanned files.")
+        if incomplete:
+            rows.append(
+                "[Search incomplete: some files were only partially read or skipped]"
+            )
+        return "\n".join(rows)
 
     async def _command(self, command: str) -> str:
         if self._shell_failure:

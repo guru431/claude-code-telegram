@@ -85,7 +85,8 @@ Bot: Working... (5s)
 Bot: [Claude shows the changes and type-check results]
 ```
 
-Control verbosity with `/verbose`:
+Use `/verbose` in agentic mode. The override applies to your Telegram user
+across projects and sessions until the bot restarts.
 
 | Level | Behavior |
 |-------|----------|

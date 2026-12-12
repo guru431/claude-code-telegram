@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+from src.agents.storage import CODEX_PREFIX, session_provider
 from src.storage.facade import Storage
 from src.utils.constants import MAX_SESSION_LENGTH
 
@@ -39,6 +40,7 @@ class ExportedSession:
     mime_type: str
     size_bytes: int
     created_at: datetime
+    truncated: bool = False
 
 
 class SessionExporter:
@@ -82,8 +84,10 @@ class SessionExporter:
 
         # Get session messages (each row holds a user prompt + Claude response).
         message_models = await self.storage.messages.get_session_messages(
-            session_id, limit=MAX_SESSION_LENGTH
+            session_id, limit=MAX_SESSION_LENGTH + 1
         )
+        truncated = len(message_models) > MAX_SESSION_LENGTH
+        message_models = message_models[:MAX_SESSION_LENGTH]
 
         # Normalise storage models into the dict shape the formatters expect.
         # Messages are stored newest-first; reverse to chronological order and
@@ -94,6 +98,8 @@ class SessionExporter:
             "created_at": session_model.created_at,
             "updated_at": session_model.last_used,
             "message_count": len(message_models),
+            "truncated": truncated,
+            "provider": session_provider(session_id),
         }
         messages: list[dict[str, Any]] = []
         for msg in reversed(message_models):
@@ -112,6 +118,8 @@ class SessionExporter:
                         "role": "assistant",
                         "content": msg.response,
                         "created_at": msg.timestamp,
+                        "provider": getattr(msg, "provider", None)
+                        or session_provider(session_id),
                     }
                 )
 
@@ -134,7 +142,10 @@ class SessionExporter:
         # Create filename. Like the HTML title, the id may hold arbitrary
         # characters (legacy data, manual edits): keep only filename-safe ones.
         timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "", session_id[:8]) or "unknown"
+        safe_id = (
+            re.sub(r"[^A-Za-z0-9_-]", "", session_id.removeprefix(CODEX_PREFIX)[:8])
+            or "unknown"
+        )
         filename = f"session_{safe_id}_{timestamp}.{extension}"
 
         return ExportedSession(
@@ -144,6 +155,7 @@ class SessionExporter:
             mime_type=mime_type,
             size_bytes=len(content.encode()),
             created_at=datetime.now(UTC),
+            truncated=truncated,
         )
 
     async def _export_markdown(self, session: dict, messages: list) -> str:
@@ -159,18 +171,32 @@ class SessionExporter:
         lines = []
 
         # Header
-        lines.append("# Claude Code Session Export")
+        lines.append(
+            f"# {'Codex' if session.get('provider') == 'codex' else 'Claude Code'} Session Export"
+        )
         lines.append(f"\n**Session ID:** `{session['id']}`")
         lines.append(f"**Created:** {_iso(session.get('created_at'))}")
         if session.get("updated_at"):
             lines.append(f"**Last Updated:** {_iso(session['updated_at'])}")
         lines.append(f"**Message Count:** {session['message_count']}")
+        if session.get("truncated"):
+            lines.append(
+                f"**History range:** Latest {MAX_SESSION_LENGTH} turns. Earlier history omitted."
+            )
         lines.append("\n---\n")
 
         # Messages
         for msg in messages:
             timestamp = _iso(msg.get("created_at"))
-            role = "You" if msg["role"] == "user" else "Claude"
+            role = (
+                "You"
+                if msg["role"] == "user"
+                else (
+                    "Codex"
+                    if msg.get("provider", session.get("provider")) == "codex"
+                    else "Claude"
+                )
+            )
             content = msg["content"]
 
             lines.append(f"### {role} - {timestamp}")
@@ -199,11 +225,22 @@ class SessionExporter:
                 "created_at": _iso(session.get("created_at")),
                 "updated_at": _iso(session.get("updated_at")),
                 "message_count": session["message_count"],
+                "truncated": session.get("truncated", False),
+                "provider": session.get("provider", "claude"),
             },
             "messages": [
                 {
                     "id": msg["id"],
                     "role": msg["role"],
+                    **(
+                        {
+                            "provider": msg.get(
+                                "provider", session.get("provider", "claude")
+                            )
+                        }
+                        if msg["role"] == "assistant"
+                        else {}
+                    ),
                     "content": msg["content"],
                     "created_at": _iso(msg.get("created_at")),
                 }
@@ -231,13 +268,16 @@ class SessionExporter:
         # contains chars outside of [0-9a-f-] (legacy data, manual edits).
         from html import escape as html_escape
 
-        safe_session_id = html_escape(str(session["id"])[:8], quote=True)
+        safe_session_id = html_escape(
+            str(session["id"]).removeprefix(CODEX_PREFIX)[:8], quote=True
+        )
+        provider_name = "Codex" if session.get("provider") == "codex" else "Claude Code"
         template = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Claude Code Session - {safe_session_id}</title>
+    <title>{provider_name} Session - {safe_session_id}</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
