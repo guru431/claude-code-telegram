@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from datetime import UTC, datetime, timedelta
@@ -824,6 +825,8 @@ async def main() -> None:
         from src.config import FeatureFlags, load_config
 
         config = load_config(config_file=args.config_file)
+        # Use the upcoming python-telegram-bot timedelta API by default.
+        os.environ.setdefault("PTB_TIMEDELTA", "1")
         apply_configured_log_level(config, args.debug)
         features = FeatureFlags(config)
 

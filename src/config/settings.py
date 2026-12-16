@@ -526,6 +526,16 @@ class Settings(BaseSettings):
             return [str(tool) for tool in v]
         return v  # type: ignore[no-any-return]
 
+    @field_validator("upload_extra_extensions", mode="before")
+    @classmethod
+    def parse_upload_extra_extensions(cls, value: Any) -> Any:
+        """Parse comma-separated extensions, including an empty setting."""
+        if isinstance(value, str):
+            return [
+                extension.strip() for extension in value.split(",") if extension.strip()
+            ]
+        return value
+
     @field_validator("github_webhook_events", mode="before")
     @classmethod
     def parse_github_webhook_events(cls, v: Any) -> Optional[List[str]]:

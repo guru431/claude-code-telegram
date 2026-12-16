@@ -863,6 +863,36 @@ def test_environment_loading(monkeypatch, tmp_path):
     assert config.log_level == "INFO"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", []),
+        (".parquet, svg", [".parquet", "svg"]),
+        ('[".parquet", "svg"]', [".parquet", "svg"]),
+    ],
+)
+def test_load_config_from_env_example(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str, expected: list[str]
+) -> None:
+    template = (Path(__file__).resolve().parents[2] / ".env.example").read_text(
+        encoding="utf-8"
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        template.replace("your_bot_token_here", "test_token")
+        .replace("your_bot_username", "test_bot")
+        .replace("/path/to/your/projects", tmp_path.as_posix())
+        .replace("123456789,987654321", "123")
+        .replace("UPLOAD_EXTRA_EXTENSIONS=\n", f"UPLOAD_EXTRA_EXTENSIONS={raw}\n"),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    with patch.dict(os.environ, clear=True):
+        config = load_config(config_file=env_file)
+
+    assert config.upload_extra_extensions == expected
+
+
 def test_load_config_does_not_log_api_keys(tmp_path):
     """Startup/error logs should not include raw provider API keys."""
     # Key-shaped values are split so the pre-commit secret scanner does not

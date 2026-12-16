@@ -86,6 +86,12 @@ def _isolate_dotenv(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _use_telegram_timedelta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the same python-telegram-bot API as the application entry point."""
+    monkeypatch.setenv("PTB_TIMEDELTA", "1")
+
+
 @pytest.fixture(scope="session")
 def _migrated_db_image() -> bytes:
     """Byte image of a fully migrated database, built once per session.
