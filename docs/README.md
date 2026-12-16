@@ -1,11 +1,12 @@
 # Documentation
 
-Quick links to every doc in this project. Start with the [README](../README.md) for an overview and quick start.
+Start with the project overview and quick start in [English](../README.md) or [Русский](../README.ru.md).
 
 ## Guides
 
 | Document | Description |
 |----------|-------------|
+| [Screenshots](screenshots/README.md) | Telegram conversations, commands and capture details in English and Russian |
 | [Setup & Installation](setup.md) | Prerequisites, authentication options, install methods, and first-run troubleshooting |
 | [Configuration](configuration.md) | Full environment variable reference, feature flags, and Pydantic Settings internals |
 | [Available Tools](tools.md) | The 20 tools Claude can use, allowlist/disallowlist config, and the per-call security checks |
