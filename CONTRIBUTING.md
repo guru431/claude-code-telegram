@@ -4,20 +4,14 @@ Thank you for your interest in contributing! This document provides guidelines f
 
 ## Development Status
 
-This project is currently under active development with the following status:
-
-- ✅ **Project Structure & Configuration** (Complete)
-- ✅ **Authentication & Security** (Complete)
-- ✅ **Bot Core & Integration** (TODO-4, TODO-5, Complete)
-- ✅ **Storage Layer** (TODO-6, Complete)
-- 🚧 **Advanced Features** (TODO-7, Next)
+Review the [implemented features](docs/project-overview.md#key-features) and [release history](CHANGELOG.md) before proposing a change. The [development guide](docs/development.md#implementation-status) explains the original milestones.
 
 ## Getting Started
 
 ### Prerequisites
 
 - Python 3.11 or higher
-- Poetry for dependency management
+- Poetry 2 for dependency management
 - Git for version control
 
 ### Setting Up Development Environment
@@ -56,7 +50,7 @@ This project is currently under active development with the following status:
    # Edit .env with your development settings
    ```
 
-4. **Verify setup**:
+4. **Verify setup** using the [development checks](docs/development.md#available-make-commands).
    ```bash
    make test
    make lint
@@ -73,132 +67,34 @@ This project is currently under active development with the following status:
 
 ### Making Changes
 
-1. **Follow the project structure**:
-   ```
-   src/
-   ├── config/     # Configuration (✅ Complete)
-   ├── security/   # Authentication & Security (✅ Complete)
-   ├── bot/        # Telegram bot (✅ Complete - TODO-4)  
-   ├── claude/     # Claude integration (✅ Complete - TODO-5)
-   └── storage/    # Database (✅ Complete - TODO-6)
-   ```
-
-2. **Write tests** for new functionality:
-   ```bash
-   # Add tests in tests/unit/ or tests/integration/
-   make test
-   ```
-
-3. **Follow code standards**:
-   ```bash
-   make format  # Auto-format code
-   make lint    # Check code quality
-   ```
-
-4. **Update documentation** as needed
+1. Find the affected component in the [module map](docs/project-overview.md#components). Follow the [command checklist](docs/development.md#adding-a-new-bot-command) when changing Telegram commands.
+2. Write tests for the behavior or contract. Follow the [test selection rules](docs/development.md#testing-guidelines) and run `make test`.
+3. Run `make format` as needed, then `make lint`. Check the [pre-commit hook](docs/development.md#daily-development).
+4. Update the relevant guides and links.
 
 ### Code Standards
 
-#### Type Hints
-
-All code must include comprehensive type hints:
+Use the [development examples](docs/development.md#code-standards) for type annotations, exception handling, SQLite timestamps and structured logging. For async handlers, annotate both parameters and the return value.
 
 ```python
-from typing import Optional, List, Dict, Any
 from pathlib import Path
+from typing import Any
+
 
 async def process_data(
-    items: List[Dict[str, Any]], 
-    config: Optional[Path] = None
+    items: list[dict[str, Any]],
+    config: Path | None = None,
 ) -> bool:
     """Process data with optional config."""
     # Implementation
     return True
 ```
 
-#### Error Handling
-
-Use the custom exception hierarchy:
-
-```python
-from src.exceptions import ConfigurationError, SecurityError
-
-try:
-    # Some operation
-    pass
-except ValueError as e:
-    raise ConfigurationError(f"Invalid configuration: {e}") from e
-```
-
-#### Logging
-
-Use structured logging:
-
-```python
-import structlog
-
-logger = structlog.get_logger()
-
-def some_function():
-    logger.info("Operation started", operation="example", user_id=123)
-    # Implementation
-```
-
-#### Testing
-
-Write comprehensive tests:
-
-```python
-import pytest
-from src.config import create_test_config
-
-@pytest.mark.asyncio
-async def test_feature():
-    """Test feature functionality."""
-    config = create_test_config(debug=True)
-    # Test implementation
-    assert config.debug is True
-```
-
 ## Contribution Types
 
-### High Priority (Current TODOs)
+### Bot features
 
-#### TODO-7: Advanced Features (Next Priority)
-- File upload handling with security validation
-- Git integration for repository operations
-- Quick actions system for common workflows
-- Session export features (Markdown, JSON, HTML)
-- Image/screenshot support and processing
-
-**Files to create/modify**:
-- `src/bot/handlers/file.py`
-- `src/git/integration.py`
-- `src/features/quick_actions.py`
-- `src/features/export.py`
-- `tests/unit/test_features.py`
-
-### Recently Completed ✅
-
-#### TODO-4: Telegram Bot Core
-- ✅ Bot connection and handler registration
-- ✅ Command routing system
-- ✅ Message parsing and formatting
-- ✅ Inline keyboard support
-- ✅ Error handling middleware
-
-#### TODO-5: Claude Code Integration
-- ✅ Subprocess management for Claude CLI
-- ✅ Response streaming and parsing
-- ✅ Session state persistence
-- ✅ Timeout handling
-- ✅ Tool usage monitoring
-
-#### TODO-6: Storage Layer
-- ✅ SQLite database schema
-- ✅ Repository pattern implementation
-- ✅ Migration system
-- ✅ Analytics and reporting
+[Uploads, image handling, Git, quick actions and session export](src/bot/features/) already have implementations. Check the [bot tests](tests/unit/test_bot/) and [current commands](README.md#commands) before extending them.
 
 ### Documentation Improvements
 
@@ -334,12 +230,7 @@ Any other context about the feature request.
 
 ### Reporting Security Issues
 
-**Do not** create public issues for security vulnerabilities.
-
-Instead:
-1. Email security concerns to [maintainer email]
-2. Include detailed description of the vulnerability
-3. Wait for acknowledgment before public disclosure
+Report security concerns privately through [GitHub Security Advisories](SECURITY.md#reporting-a-vulnerability). Include the details requested there. Do not file a public issue or disclose details before the maintainers respond.
 
 ### Security Guidelines
 
@@ -411,7 +302,7 @@ Instead:
 ### Debugging
 - Use `make run-debug` for detailed logging
 - Check test output with `make test`
-- Run type checking with `poetry run mypy src`
+- Follow the [type checking guide](docs/development.md#code-style) to distinguish new errors from known diagnostics
 
 ## Recognition
 

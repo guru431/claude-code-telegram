@@ -30,26 +30,28 @@ Highest precedence first:
 
 ### Required Settings
 
+Set private values in your environment or a local copy of [.env.example](../.env.example). Configure [user access](#user-access-control) before starting the bot.
 ```bash
 # Telegram Bot Configuration
-TELEGRAM_BOT_TOKEN=1234567890:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
+TELEGRAM_BOT_TOKEN=
 TELEGRAM_BOT_USERNAME=your_bot_name
 
 # Security
 APPROVED_DIRECTORY=/path/to/your/projects
 ```
 
-### Optional Settings
-
-#### User Access Control
+### User Access Control
 
 ```bash
 # Comma-separated list of allowed Telegram user IDs
 ALLOWED_USERS=123456789,987654321
 ```
 
-The Telegram ID whitelist is the only authentication method. There is no
-token-login flow.
+The [Telegram ID whitelist](../src/main.py) is the only authentication method. Without an allowed user the bot refuses to start. The development-only exception requires **both** `DEVELOPMENT_MODE=true` and `ALLOW_ALL_USERS=true` and gives every Telegram user access.
+
+Use `ADMIN_USERS` to limit privileged commands such as `/restart`, `/schedule` and `/events`. [Settings.is_admin](../src/config/settings.py) distinguishes an omitted variable (fall back to `ALLOWED_USERS`) from an empty `ADMIN_USERS=` (no administrators). Both lists take comma-separated Telegram IDs. Admin status does not bypass authentication.
+
+### Optional Settings
 
 #### Security Relaxation (Trusted Environments Only)
 
@@ -66,7 +68,7 @@ DISABLE_SECURITY_PATTERNS=false
 DISABLE_TOOL_VALIDATION=false
 ```
 
-### Codex
+#### Codex
 
 Codex is an optional second backend. Install Codex CLI (tested: `0.163.0`) and
 run `codex login` as the operating-system account that runs the bot. The CLI
@@ -75,7 +77,8 @@ authentication files or requires the optional Python `openai` package.
 
 Use `/agent` to inspect the current backend, `/agent codex` to select Codex,
 and `/agent claude` to return to Claude. Selection persists in SQLite for each
-Telegram user and canonical working directory, including project topics.
+Telegram user and canonical working directory. In project topics, the preference
+stays with the topic root even after moving to a subdirectory.
 Each backend keeps its own sessions; switching does not transfer conversation
 history. `/new`, streaming, Stop, image inputs and session export work with both.
 `/sessions` labels Codex sessions and restores their backend when selected.
@@ -97,25 +100,26 @@ Discovery of sessions created outside the bot remains Claude-only.
 | `CODEX_CACHED_INPUT_COST_PER_MILLION` | unset | Optional cached-input price estimate |
 | `CODEX_OUTPUT_COST_PER_MILLION` | unset | Optional output-token price estimate |
 
-Codex reports tokens rather than a billed dollar amount. `/cost` shows Codex's
+Codex reports tokens. The CLI supplies no billed dollar amount. `/cost` shows Codex's
 daily token count and explicitly identifies unpriced usage. Set all three prices
-only when a rate-based estimate is appropriate. Token limits are checked as usage
-events arrive; one model response can overshoot a limit. Usage on failed and
+only when a rate-based estimate is appropriate. Leave them unset for ChatGPT
+login. Token limits are independent of dollar estimates and are checked as usage
+events arrive. One model response can overshoot a limit. Usage on failed and
 interrupted turns also counts when the CLI reports it. No automatic replay is
 performed after a timeout or a process failure.
 
-At 60% of the effective request budget, the bot sends one
-[in-turn notice](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn) to
-prioritize the requested result. The hard limit still includes cached input and
-the remaining daily allowance. A final answer already completed before the last
-usage update is delivered even if that update exceeds the soft limit; all reported
-tokens are recorded.
+The effective token limit is bounded by the request cap and the available daily
+allowance. At 60% the bot sends one
+[in-turn notice](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn)
+via `turn/steer`. At the limit it interrupts an unfinished turn. Cached input
+counts toward both limits. A late usage update cannot discard a completed answer.
+All reported usage still counts.
 
-Bot runs use compact assistant instructions and load one project entry point
-(`AGENTS.md`, falling back to `CLAUDE.md`, up to 8 KiB). The full development guide
-remains available through file tools and must be consulted for code/configuration
-changes. Simple factual questions use targeted document lookup instead of loading
-unrelated development guides and change logs.
+The [adapter](../src/agents/codex.py) disables native project document loading.
+It reads the first 8 KiB of one file in the working directory (`AGENTS.md`,
+falling back to `CLAUDE.md`) as untrusted context. Keep project entry points short.
+Use the file tools to consult relevant guides before changing code or configuration.
+For a factual question, start with a literal search and read only the matching pages.
 
 `read_file` returns numbered pages (120 lines by default, at most 400), with an
 explicit continuation line. `search_files` performs case-insensitive literal
@@ -138,15 +142,26 @@ isolation for arbitrary project scripts; the application's command checks remain
 necessary, as with the Claude backend. Direct file tools reject outside paths
 and secret files. Do not use untrusted executable project scripts as a substitute
 for direct file tools.
+
+The [command tool](../src/agents/tools.py) limits the RPC to 10 seconds on native
+Windows, where the tested CLI lacks a custom output cap. The 6,000-character
+display limit applies after buffering. POSIX uses 30 seconds and a 128 KiB RPC
+output cap. Stop first requests `command/exec/terminate`. On unsupported versions
+it terminates only the current run's process tree.
+
 If the Windows sandbox fails, further shell attempts in that run fail immediately
 and recommend the direct lookup tools. The bot never falls back to an unconfined shell.
 
-User hooks, apps, plugins, memories and unrelated MCP servers are disabled for
-bot runs. Only servers explicitly configured through the bot's `MCP_CONFIG_PATH`
-are enabled. Webhook and scheduled Codex runs are ephemeral and expose only
-read/list tools, with no shell, writes, external MCP or network. Permission
-expansion requests are rejected. Questions are delivered to Telegram; only the
-requesting user can answer, and stale buttons stop working after completion.
+Native shell, hooks, apps, plugins, memories and inherited MCP servers are
+disabled. A regular run can use servers explicitly configured with `ENABLE_MCP`
+and `MCP_CONFIG_PATH`. The bridge applies these rules to tool selection.
+
+- An explicit override accepts SDK names and dynamic names, such as `Read` / `read_file`, `Grep` / `search_files`, `LS` or `Glob` / `list_directory`, `Write` / `write_file`, `Edit` / `edit_file` and `Bash` / `run_command`. An empty override exposes no tools. Any override disables external MCP.
+- Configured denials take precedence over an override. A denial scoped to SDK arguments disables the entire corresponding dynamic tool because the bridge cannot reproduce argument matching.
+- Webhooks and scheduled runs are ephemeral. Only reading, literal search and listing are available, even if an override includes writes. Shell, external MCP and network access stay disabled.
+- Native execution and file-change approvals are declined. User input in Telegram cannot expand filesystem or network permissions. Answers must come from the original user in the same chat and reference the pending message. Stop, timeout and completion invalidate its buttons.
+
+See [provider tests](../tests/unit/test_agents.py) and [file lookup tests](../tests/unit/test_agent_lookup.py) when changing these contracts.
 
 The adapter requires permission profiles. If an existing Codex configuration
 sets legacy `sandbox_mode`, use a separate `CODEX_HOME` without that setting and
@@ -158,7 +173,7 @@ before updating the CLI.
 
 ```bash
 # Authentication
-ANTHROPIC_API_KEY=sk-ant-api03-...    # Optional: API key for SDK (uses CLI auth if omitted)
+ANTHROPIC_API_KEY=                    # Optional. Leave unset to use CLI authentication.
 
 # Maximum conversation turns before requiring new session
 CLAUDE_MAX_TURNS=10
@@ -176,6 +191,8 @@ CLAUDE_MAX_COST_PER_REQUEST=5.0
 # Allowed Claude tools (comma-separated list; see docs/tools.md for descriptions)
 CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,MultiEdit,NotebookRead,NotebookEdit,WebFetch,TodoRead,TodoWrite,WebSearch,Skill,AskUserQuestion,EnterPlanMode,ExitPlanMode
 ```
+
+In agentic mode `/cost` shows today's spending and remaining budget, 7-day and 30-day trends, the most expensive runs today and Codex token usage. [RateLimiter.BUDGET_WARN_FRACTION](../src/security/rate_limiter.py) triggers a warning in a reply once per user per daily window at 80% of the cost cap.
 
 #### Rate Limiting
 
@@ -209,12 +226,12 @@ AUDIT_LOG_RETENTION_DAYS=365     # Days to keep audit logs
 
 ```bash
 # Agentic mode (default: true)
-# true  = conversational mode: /start, /new, /status, /verbose, /repo,
-#         /sessions, /schedule, /events, /restart (+ /sync_threads when
-#         ENABLE_PROJECT_THREADS=true)
+# true  = conversational mode with agent selection and admin controls
 # false = classic terminal mode with the full command set and inline keyboards
 AGENTIC_MODE=true
 ```
+
+See [commands by mode](../README.md#commands). The [registration checklist](development.md#adding-a-new-bot-command) covers handlers, menus, audit and tests.
 
 #### Feature Flags
 
@@ -232,14 +249,22 @@ ENABLE_FILE_UPLOADS=true
 # Enable quick action buttons (classic mode)
 ENABLE_QUICK_ACTIONS=true
 
+# Render streaming drafts and choose the default level of progress detail
+ENABLE_STREAM_DRAFTS=false
+VERBOSE_LEVEL=1
+
 # Enable voice message transcription
 ENABLE_VOICE_MESSAGES=true
 VOICE_PROVIDER=mistral              # 'mistral' (default) or 'openai'
+VOICE_REVIEW_TRANSCRIPTION=false    # Let the user send, edit or cancel before execution
+VOICE_BASE_URL=                     # Optional OpenAI-compatible endpoint
 MISTRAL_API_KEY=                     # Required when VOICE_PROVIDER=mistral
-OPENAI_API_KEY=                      # Required when VOICE_PROVIDER=openai
+OPENAI_API_KEY=                      # For OpenAI unless using a custom endpoint
 VOICE_TRANSCRIPTION_MODEL=           # Default: voxtral-mini-latest (Mistral) or whisper-1 (OpenAI)
 VOICE_MAX_FILE_SIZE_MB=20            # Max Telegram voice file size to download (1-200MB)
 ```
+
+See [verbosity levels](tools.md#verbose-output) and [voice setup](setup.md#voice-message-transcription) for behavior and optional dependencies.
 
 #### Agentic Platform
 
@@ -247,10 +272,11 @@ VOICE_MAX_FILE_SIZE_MB=20            # Max Telegram voice file size to download 
 # Webhook API Server
 ENABLE_API_SERVER=false               # Enable FastAPI webhook server
 API_SERVER_PORT=8080                  # Server port (default: 8080)
+API_DOCS_ENABLED=false                # Expose interactive /docs only in trusted environments
 
 # Webhook Authentication
-GITHUB_WEBHOOK_SECRET=your-secret    # GitHub HMAC-SHA256 secret
-WEBHOOK_API_SECRET=your-secret       # Bearer token for generic providers
+GITHUB_WEBHOOK_SECRET=               # GitHub HMAC-SHA256 secret
+WEBHOOK_API_SECRET=                  # Bearer token for generic providers
 
 # Job Scheduler
 ENABLE_SCHEDULER=false                # Enable cron job scheduler
@@ -302,9 +328,19 @@ bindings. Running `/sync_threads` recalculates the plan with the latest settings
 Disabled projects and unavailable directories keep their topics. Removing a
 project from the registry closes its topic and preserves the conversation.
 
-Run `python scripts/sync_projects_yaml.py --dry-run` from the checkout to preview
-new registry entries and optional `--prune` removals. The script reads
-`PROJECTS_CONFIG_PATH` from the environment or the checkout's `.env`.
+Start from [projects.example.yaml](../config/projects.example.yaml). The local registry
+has two writers, [automatic discovery](../src/projects/discovery.py) and the
+[sync script](../scripts/sync_projects_yaml.py). Both use the shared directory
+scanner, path checks and atomic YAML writer. The sync script also requires
+a `.git` file or directory for new entries. Preserve manual entries and existing
+bindings. Check the [discovery](../tests/unit/test_projects/test_discovery.py)
+and [sync](../tests/unit/test_projects/test_sync_script.py) tests when editing either writer.
+
+Run `poetry run python scripts/sync_projects_yaml.py --dry-run` to preview changes
+to the registry on disk. The script reads `PROJECTS_CONFIG_PATH` from the environment
+or the checkout's `.env`. Missing directories remain listed unless you request
+`--prune`. Review removals with `--dry-run --prune` first. The separate
+`/sync_threads preview` command previews Telegram changes.
 
 #### Automation Budget
 
@@ -340,8 +376,8 @@ TOOL_PATH_BOUNDARY=approved
 ```bash
 # Load <working_directory>/.claude/settings.json as trusted agent configuration.
 # Off by default: hooks declared there execute arbitrary commands, which makes
-# the file a stronger vector than the CLAUDE.md the same run already wraps as
-# untrusted data. When on, the bot logs the load and the hook names it found.
+# project settings a source of executable code. The adapter treats CLAUDE.md
+# as untrusted text. With project trust enabled it logs the hook names it found.
 TRUST_PROJECT_SETTINGS=false
 ```
 
@@ -367,10 +403,9 @@ DEBUG=false
 DEVELOPMENT_MODE=false
 
 # Environment override (development, testing, production).
-# Defaults to "production" when unset — every difference in the development
-# profile is a relaxation (open /docs, ALLOW_ALL_USERS honoured, 10x looser
-# rate limit), so an unconfigured deployment must not land there.
-ENVIRONMENT=development
+# production is the default. Development relaxes rate limits and authentication.
+# The interactive /docs route has its own API_DOCS_ENABLED switch in every profile.
+ENVIRONMENT=production
 ```
 
 #### Webhook (Telegram Polling vs Webhook)
@@ -477,7 +512,8 @@ Available feature flags:
 - `file_uploads_enabled`: File upload handling
 - `quick_actions_enabled`: Quick action buttons
 - `webhook_enabled`: Telegram webhook mode (vs polling)
-- `voice_messages_enabled`: Voice message transcription (default: true)
+- `voice_messages_enabled` requires transcription to be enabled and a configured provider
+- `stream_drafts_enabled` controls Telegram drafts (default off)
 - `development_features_enabled`: Development-only features
 
 ## Validation
@@ -495,11 +531,10 @@ The configuration system performs extensive validation:
 - `TELEGRAM_WEBHOOK_SECRET` is required when `WEBHOOK_URL` is set (and must match `[A-Za-z0-9_-]{1,256}`)
 - `PROJECT_THREADS_CHAT_ID` is required when `PROJECT_THREADS_MODE=group`, and `PROJECTS_CONFIG_PATH` is required whenever `ENABLE_PROJECT_THREADS=true`
 
-The voice provider's API key (`MISTRAL_API_KEY` / `OPENAI_API_KEY`) is **not**
-checked at startup: a missing key only disables transcription, and a voice
-message is answered with a notice naming the variable to set. The bot starts
-normally, which is what keeps the default `ENABLE_VOICE_MESSAGES=true` usable
-without a voice provider.
+Voice credentials are checked when transcription is used. Missing credentials
+disable transcription without blocking startup. An OpenAI-compatible service
+can be configured with `VOICE_BASE_URL` alone. See
+[voice_transcription_available](../src/config/settings.py).
 
 ### Value Validation
 
@@ -520,7 +555,7 @@ without a voice provider.
 
 #### Option 2: Direct API Key
 ```bash
-ANTHROPIC_API_KEY=sk-ant-api03-...    # your key
+ANTHROPIC_API_KEY=                    # Set privately in the runtime environment
 ```
 
 ## Troubleshooting

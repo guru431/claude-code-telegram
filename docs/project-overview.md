@@ -2,7 +2,7 @@
 
 ## Project Description
 
-A Telegram bot that provides remote access to Claude Code, allowing developers to interact with their projects from anywhere. The default interaction model is **agentic mode** -- a conversational interface where users chat naturally with Claude. A classic terminal-like mode with the full command set and inline keyboards is also available.
+The bot connects Telegram to Claude Code and, optionally, Codex. Users can chat with an agent in **agentic mode** (the default) or use terminal-style commands and inline keyboards in classic mode. See the [command list](../README.md#commands) for the user interface and the [command checklist](development.md#adding-a-new-bot-command) before changing it.
 
 ## Core Objectives
 
@@ -22,8 +22,8 @@ A Telegram bot that provides remote access to Claude Code, allowing developers t
 ## Key Features
 
 ### Agentic Mode (Default)
-- Natural language conversation with Claude -- no commands needed
-- Minimal command set: `/start`, `/new`, `/status`, `/cost`, `/verbose`, `/repo`, `/sessions`, `/restart` (plus `/schedule` and `/events` for admins)
+- Natural language requests and per-project agent selection with `/agent`
+- Session controls, cost reporting, verbosity and administrative commands
 - Automatic session persistence per user/project directory
 - File and image upload support
 
@@ -41,7 +41,7 @@ A Telegram bot that provides remote access to Claude Code, allowing developers t
 - **Notifications**: Rate-limited Telegram delivery for agent responses
 
 ### Claude Code Integration
-- Full Claude Code SDK integration (CLI fallback)
+- Asynchronous streaming through the Claude Agent SDK
 - Session management per user/project
 - Tool usage visibility
 - Cost tracking and limits
@@ -57,65 +57,56 @@ A Telegram bot that provides remote access to Claude Code, allowing developers t
 
 ### Components
 
-1. **MessageOrchestrator** (`src/bot/orchestrator.py`)
-   - Routes to agentic or classic handlers based on mode
-   - Dependency injection for all handlers
+[Application startup](../src/main.py) builds the dependencies in `create_application()`. The bot injects them into `context.bot_data`. For example, handlers use `context.bot_data["auth_manager"]`, `["security_validator"]`, `["claude_integration"]` and `["storage"]`. The compatibility key `claude_integration` now holds the [AgentRouter](../src/agents/router.py).
 
-2. **Configuration** (`src/config/`)
-   - Pydantic Settings v2 with environment variables
-   - Feature flags for dynamic functionality control
-
-3. **Authentication** (`src/security/`)
-   - User verification, token management, permission checking
-   - Input validation and security middleware
-
-4. **Claude Integration** (`src/claude/`)
-   - SDK and CLI backends via facade pattern
-   - Session state management and auto-resume
-
-5. **Storage Layer** (`src/storage/`)
-   - SQLite database with repository pattern
-   - Session persistence, analytics, cost tracking
-
-6. **Event Bus** (`src/events/`)
-   - Async pub/sub with typed subscriptions
-   - AgentHandler bridges events to Claude
-   - EventSecurityMiddleware validates events
-
-7. **Webhook API** (`src/api/`)
-   - FastAPI server for external webhooks
-   - GitHub HMAC-SHA256 + generic Bearer token auth
-
-8. **Scheduler** (`src/scheduler/`)
-   - APScheduler with cron triggers
-   - Persistent job storage in SQLite
-
-9. **Notifications** (`src/notifications/`)
-   - Rate-limited Telegram delivery
-   - Message splitting and broadcast support
+| Area | Where to make changes |
+| --- | --- |
+| Configuration | [Settings](../src/config/settings.py) defines Pydantic v2 fields and validators. [loader.py](../src/config/loader.py) applies environment profiles. [features.py](../src/config/features.py) exposes feature flags. |
+| Telegram | [core.py](../src/bot/core.py) wires middleware. [orchestrator.py](../src/bot/orchestrator.py) selects a mode, checks topic routing and registers [commands, messages and callbacks](../src/bot/handlers/). |
+| Features | [bot/features](../src/bot/features/) contains Git, uploads, image handling, quick actions, export, conversation mode and [voice transcription](../src/bot/features/voice_handler.py). Staged files stay under `.tmp/uploads/` with mode `0700` on POSIX. |
+| Project topics | [registry.py](../src/projects/registry.py) loads YAML. [discovery.py](../src/projects/discovery.py) discovers directories. [thread_manager.py](../src/projects/thread_manager.py) synchronizes Telegram topics. Check the [registry preview](configuration.md#project-thread-mode) before applying changes. |
+| Agent runs | [AgentBackend](../src/agents/types.py) defines the interface. [ClaudeIntegration](../src/claude/facade.py) wraps the [Claude SDK](../src/claude/sdk_integration.py) manager. Its [CodexIntegration](../src/agents/codex.py) subclass uses the Codex app-server manager. |
+| Persistence | [storage](../src/storage/) uses aiosqlite. `database.py` owns connections and schema, `models.py` converts rows, and `repositories.py` and `facade.py` manage users, sessions, messages, tool usage, audit logs, costs and topic bindings. |
+| Access | [WhitelistAuthProvider](../src/security/auth.py) checks Telegram IDs. The [security package](../src/security/) also contains validators, token bucket limits, budgets and audit logs. [middleware](../src/bot/middleware/) applies the checks to updates. |
+| Automation | [FastAPI](../src/api/) and [APScheduler](../src/scheduler/) publish typed [events](../src/events/). The [notification service](../src/notifications/service.py) splits and delivers responses to Telegram with rate limiting. |
 
 ### Data Flow
 
-**Agentic mode (direct messages):**
-```
-User Message -> Telegram -> Middleware Chain -> MessageOrchestrator
-    -> ClaudeIntegration.run_command() -> Response -> Telegram
-```
+1. Messages and inline callbacks pass through security (group `-3`), authentication (`-2`) and rate limiting (`-1`). Only the first matching handler in each group runs.
+2. With `AGENTIC_MODE=true`, plain text reaches `MessageOrchestrator.agentic_text()` in group 10. Classic mode routes text through `handlers/message.py`. Slash commands use separate registrations in group 0.
+3. Text handlers reserve budget before calling `claude_integration.run_command()`. The router selects a backend, the facade runs the request and the bot streams progress. The handlers record the interaction in SQLite via [persist_interaction](../src/bot/utils/claude_run.py) and send the final response. Automated runs use `run_claude_for_user()` in the same module.
 
-**External triggers (webhooks/scheduler):**
-```
-Webhook/Cron -> EventBus -> AgentHandler -> ClaudeIntegration
-    -> AgentResponseEvent -> NotificationService -> Telegram
-```
+#### Sessions
+
+`/agent claude` and `/agent codex` persist the choice per Telegram user and canonical directory. Within a topic the preference stays with the topic root when the user enters a subdirectory. A session still belongs to its user, backend and working directory. [ProviderSessionStorage](../src/agents/storage.py) isolates loading, listing and eviction. [Session management](../src/claude/session.py) resumes eligible sessions from SQLite.
+
+- **Claude** uses `ClaudeSDKManager` and `ClaudeSDKClient` for async streaming. Take the session ID from `ResultMessage`. If absent, the adapter can reuse an ID reported in the stream or the previous ID. Never generate one locally. A resumed conversation may return a new ID. [find_local_sessions](../src/claude/local_sessions.py) also reads JSONL under `~/.claude/projects/` for CLI and VS Code sessions.
+- **Codex** stores `codex:<native thread id>`. Validate provider, owner and directory first. Strip the prefix for the app-server RPC and never send an unprefixed Claude ID to Codex. See [Codex settings and limits](configuration.md#codex) for context loading and token accounting.
+
+#### Telegram output
+
+Use [markdown_to_telegram_html](../src/bot/utils/html_format.py) to convert agent Markdown to Telegram HTML such as `<b>`, `<i>`, `<code>`, `<pre>` and `<a>`. Escape dynamic values and select `ParseMode.HTML`. Keep the plain-text fallback for rejected HTML. Apply [redact_secrets](../src/security/secret_patterns.py) before exposing output.
+
+With `ENABLE_STREAM_DRAFTS=true`, [DraftStreamer](../src/bot/utils/draft_streamer.py) combines a compact tool header and response body. It reuses one `draft_id` for successive `sendMessageDraft` updates. The [verbosity setting](tools.md#verbose-output) controls progress details.
+
+The [FastMCP stdio server](../src/mcp/telegram_server.py) validates `send_image_to_user` requests. The bot's stream callback intercepts the call, [validates the image path again](../src/bot/utils/image_extractor.py) against the run boundary and handles Telegram delivery.
+
+#### Automation and delivery
+
+- `POST /webhooks/{provider}` verifies GitHub HMAC-SHA256 or a generic Bearer token and atomically deduplicates deliveries in `webhook_events`. The async `EventBus` publishes a `WebhookEvent` to [AgentHandler.handle_webhook](../src/events/handlers.py). `WebhookAuditLogger` records events and cannot veto them. Keep `_WEBHOOK_READONLY_TOOLS` for untrusted payloads. It excludes Bash, file writes, delegation and web access.
+- APScheduler persists cron jobs in SQLite and publishes scheduled events to `handle_scheduled()`. Both routes use `AUTOMATION_AGENT`, [AUTOMATION_USER_ID](../src/utils/constants.py) (`-1`) and `AUTOMATION_MAX_COST_PER_DAY`. With `ephemeral=True`, costs are recorded and the prompt and response go in audit JSON. No session foreign key is needed. The run consumes no slot in `max_sessions_per_user` and cannot evict the owner's sessions. All automated Codex runs have [read-only tools](configuration.md#codex).
+- An `AgentResponseEvent` reaches `NotificationService`. It redacts and persists chunks in SQLite `notification_outbox` per event and chat **before** queueing. It checkpoints each successful send and removes the row only after the last chunk. A crash between acceptance and checkpointing can repeat the last chunk.
+- After transient retries run out, delivery becomes due again in five minutes. Startup resumes from the first unconfirmed chunk. Permanent failures retain a diagnostic row and are excluded from retries. A shutdown timeout makes interrupted deliveries eligible for retry.
+
+### Shutdown
+
+`run_application()` owns teardown. Cancelling `start()` alone does not close the bot. Stop the schedulers, drain agent jobs, then drain the event bus before stopping notifications. Only then call `ClaudeCodeBot.stop()` to close the Telegram client, shut down the agent backends and close SQLite last. Otherwise a final notification can be lost.
+
+A requested shutdown takes precedence over a simultaneous normal core task return. Unexpected core exits and `/restart` request a relaunch via a nonzero exit code. The launcher must handle it. See [shutdown tests](../tests/unit/test_main.py) and [delivery tests](../tests/unit/test_notifications/test_service.py).
 
 ### Security Model
 
-- **Directory Isolation**: All operations confined to approved directory tree
-- **User Authentication**: Telegram ID whitelist (the only auth method — no token-login flow)
-- **Rate Limiting**: Prevent abuse and control costs
-- **Webhook Verification**: HMAC-SHA256 and Bearer token authentication
-- **Audit Trail**: Log all operations for security review
-- **Input Validation**: Sanitize all user inputs
+[Whitelist authentication and directory isolation](../SECURITY.md#security-model) apply in both modes. Classic mode adds text validation. Agentic prompts rely on [per-tool controls](tools.md#security-layers). Maintain the webhook checks above, rate limits and audit trail for both successful and rejected operations.
 
 ## Development Principles
 

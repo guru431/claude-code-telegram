@@ -31,7 +31,7 @@ When Claude uses a tool during a conversation, the tool name appears in real-tim
 
 | Tool | Icon | Description |
 |------|------|-------------|
-| **Bash** | 💻 | Execute shell commands (e.g., `git`, `npm`, `pytest`, `make`). Subject to directory boundary enforcement and, in classic mode, dangerous-pattern blocking. |
+| **Bash** | 💻 | Execute shell commands (e.g., `git`, `npm`, `pytest`, `make`). Bash path checks apply in both modes. Classic mode also checks the user's message text. |
 
 ### Notebooks
 
@@ -85,8 +85,9 @@ Bot: Working... (5s)
 Bot: [Claude shows the changes and type-check results]
 ```
 
-Use `/verbose` in agentic mode. The override applies to your Telegram user
-across projects and sessions until the bot restarts.
+Set `VERBOSE_LEVEL` from 0 to 2 (default 1). In agentic mode `/verbose`
+overrides it for your Telegram user across projects and sessions until the
+bot restarts. The typing indicator refreshes about every four seconds at all levels.
 
 | Level | Behavior |
 |-------|----------|
@@ -98,7 +99,7 @@ across projects and sessions until the bot restarts.
 
 ### Allowing / Disallowing Tools
 
-The default allowed tools list is defined in `src/config/settings.py` and can be overridden with environment variables:
+[Settings.claude_allowed_tools](../src/config/settings.py) defines the default SDK list. Use environment variables to override it. See [Codex](configuration.md#codex) for the separate dynamic tool mappings.
 
 ```bash
 # Allow only specific tools (comma-separated)
@@ -108,12 +109,13 @@ CLAUDE_ALLOWED_TOOLS=Read,Write,Edit,Bash,Glob,Grep,LS,Task,TaskOutput,MultiEdit
 CLAUDE_DISALLOWED_TOOLS=Bash,Write
 ```
 
-To hand the SDK no tool restrictions at all (e.g. to reach MCP tools that are not on the list):
+Only in a trusted environment, `DISABLE_TOOL_VALIDATION` can clear the two lists passed to `ClaudeAgentOptions` for runs without an explicit override. This can enable MCP tools outside the default list.
 
 ```bash
 # Passes BOTH allowed_tools=None AND disallowed_tools=None to the SDK, so
 # CLAUDE_DISALLOWED_TOOLS stops being enforced too. Path and bash boundary
-# checks still apply. Trusted environments only.
+# checks still apply. An explicit per-run tool set, including the read-only
+# webhook override, retains the configured denials. Trusted environments only.
 DISABLE_TOOL_VALIDATION=true
 ```
 
@@ -121,21 +123,25 @@ DISABLE_TOOL_VALIDATION=true
 
 Even when a tool is allowed, additional security checks apply. The exact checks depend on the run mode:
 
-1. **File path validation** (all modes) — `Read`, `Write`, `Edit`, `MultiEdit`, `Grep`, `Glob`, `LS` and the Notebook tools must target paths within the `APPROVED_DIRECTORY`. Path traversal is blocked, and the basename is checked against the secret blocklist (`.env`, `id_rsa`, `*.pem`, …) so an in-boundary secret cannot be read either.
+1. **File path validation** applies to `Read`, `Write`, `Edit`, `MultiEdit`, `Grep`, `Glob`, `LS` and notebook tools. The [SDK callback](../src/claude/sdk_integration.py) checks traversal and secret basenames such as `.env`, `.ssh`, `id_rsa` and `*.pem`. The [tool path boundary](configuration.md#tool-path-boundary) also covers Bash operands and images sent via `send_image_to_user`. The narrow Claude-internal exception covers only `~/.claude/plans/` and `~/.claude/todos/`. Keep settings files outside this exception.
 
-2. **Bash directory boundary checks** (all modes) — `check_bash_directory_boundary` is the only static analysis applied to bash, and it enforces exactly these rules:
+2. **Bash directory boundary checks** apply in all modes. The static check `check_bash_directory_boundary` covers the following cases.
 
    - a subshell or command substitution (`$(…)`, `` `…` ``, `<(…)`, `>(…)`) — **denied**, because its contents cannot be inspected;
    - a command that cannot be tokenized (e.g. an unclosed quote) — **denied**, fail-closed;
    - inline interpreter code (`python3 -c …`, `node -e …`, `eval "…"`) — **denied**, including through `sudo`/`env`/`xargs` wrappers, because a code string is not a path and would falsely "pass" a path check;
    - a remote URL given to `curl`/`wget`/`fetch` — **denied**, for the same reason;
-   - path operands of filesystem-modifying commands (`mkdir`, `cp`, `mv`, `rm`, `tee`, `chmod`, `tar`, …), of read-only path commands (`cat`, `grep`, `sed`, `head`, …), of `find`, and every redirection target (`> file`, `2>>file`) — resolved and required to stay inside the approved directory, and their basenames checked against the same secret blocklist;
-   - directory flags of sandbox-excluded tooling (`git -C`, `poetry -C`, `npm --prefix`) — boundary-checked.
+   - path operands of filesystem-modifying commands (`mkdir`, `cp`, `mv`, `rm`, `tee`, `chmod`, `tar`, …), of read-only path commands (`cat`, `grep`, `sed`, `head`, …), of `find`, and every redirection target (`> file`, `2>>file`) — resolved and required to stay inside the configured boundary, and their basenames checked against the same secret blocklist;
+   - directory flags of project tools (`git -C`, `poetry -C`, `npm --prefix`) — boundary-checked.
 
-   There is **no** rule matching "dangerous" command names as such: `rm -rf` inside the approved directory is allowed, `sudo` is not blocked (it is unwrapped so the command it launches gets classified), and pipes are chain separators rather than a violation. Protection against a destructive-but-in-boundary command is the OS sandbox (`SANDBOX_ENABLED`), not this layer. On native Windows the CLI has no OS sandbox (macOS, Linux and WSL2 only), so `SANDBOX_ENABLED` does nothing there and this check is the last layer for Bash; the bot logs a warning the first time the CLI reports "Sandbox disabled".
+   An in-boundary command can still delete data. The check unwraps commands such as `sudo` and treats pipes as separators. Obtain authorization before destructive operations. Keep the OS sandbox enabled where supported. See [Windows limitations](../SECURITY.md#3-input-validation).
 
-3. **Message-content validation** (classic mode only) — `SecurityValidator.DANGEROUS_PATTERNS` is applied to the user's *message text* and to path arguments. It is deliberately not applied in agentic mode, where the text is a prompt to Claude rather than a shell command.
+   `SANDBOX_EXCLUDED_COMMANDS` defaults to `git,poetry`. Keep `pip`, `npm`, `make` and `docker` sandboxed because installation scripts, recipes and mounts can execute code or affect the host. Pair every exclusion with directory-flag handling in `_FLAG_PATH_ONLY_COMMANDS` and `_PATH_BEARING_FLAGS` in [monitor.py](../src/claude/monitor.py). Cover changes in the [boundary tests](../tests/unit/test_claude/test_monitor.py).
+
+3. **Message-content validation** through [validate_message_content](../src/bot/middleware/security.py) applies to ordinary classic-mode input. Callback queries and registered answers take separate paths. Agentic text is a prompt, so the shell-pattern filter is skipped. Path and tool checks remain necessary in both modes. `DISABLE_SECURITY_PATTERNS` relaxes pattern matching in [SecurityValidator](../src/security/validators.py). It does not switch off the separate middleware filter.
 
 4. **Audit logging** (all modes) — Security violations and privileged commands are recorded for review.
 
-See [Security](../SECURITY.md) for the full security model.
+### Historical changes
+
+Version 1.4.0 replaced `ToolMonitor` with SDK tool lists and `can_use_tool`. The unregistered `threat_detection_middleware` was removed in July 2026. Its design lacked a bound on per-user state. Keep enforcement in the [registered middleware](../src/bot/core.py) and per-tool checks. See [Security](../SECURITY.md) for the full model.

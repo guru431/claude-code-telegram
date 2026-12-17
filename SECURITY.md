@@ -11,30 +11,25 @@
 The Claude Code Telegram Bot implements a defense-in-depth security model with multiple layers:
 
 ### 1. Authentication & Authorization
-- **User Whitelist**: Only pre-approved Telegram user IDs can access the bot. This is the *only* authentication method — there is no token-login flow
+- The Telegram ID whitelist is the only authentication method. Empty lists fail closed except for the [explicit development opt-in](docs/configuration.md#user-access-control). Check administrator privileges separately.
 - **Session Management**: Secure session handling with timeout and cleanup
 
 ### 2. Directory Boundaries
-- **Approved Directory**: All operations confined to a pre-configured directory tree
+- [Tool path boundaries](docs/configuration.md#tool-path-boundary) restrict project access to the approved directory or the working directory of the run. See the [tool checks and exceptions](docs/tools.md#security-layers).
 - **Path Validation**: Prevents directory traversal attacks (../../../etc/passwd)
 - **Startup Readability Check**: `APPROVED_DIRECTORY` is checked for read/execute access once at startup; the bot refuses to start otherwise. There is no per-operation permission check — the boundary is enforced by path resolution and the OS sandbox (where one exists — see the Windows note below)
 
 ### 3. Input Validation
-- **Command Sanitization**: All user inputs sanitized to prevent injection attacks
+- Classic mode checks ordinary message text for dangerous patterns. In both modes protect operations at the tool boundary.
 - **File Type Validation**: Only allowed file types can be uploaded
-- **Path Sanitization**: Removes dangerous characters and patterns (`;`, `&&`, `$()`, `..`)
+- Path validation rejects traversal and checks dangerous patterns.
 - **Secret File Protection**: Blocks access to `.env`, `.ssh`, `id_rsa`, `.pem` files
 
-> **Important — agentic mode (the default, `AGENTIC_MODE=true`):** the
-> command/path text heuristics above (`;`, `&&`, `$()`, `..`) run in **classic
-> mode only**. In agentic mode the user's message is a *prompt to Claude*, not a
-> shell command, so applying them would block normal conversation; they are
-> intentionally **not** applied. Do not assume message-content filtering is
-> active in the default mode. Safety there is enforced at the **tool level**:
-> the SDK allow/deny tool lists, the SDK `can_use_tool` callback (file-path
-> boundaries and secret-basename blocking), `check_bash_directory_boundary`,
-> and the OS sandbox. Harden those layers (and keep `SANDBOX_ENABLED` on)
-> rather than relying on input sanitization in agentic mode.
+> **Agentic mode** is the default (`AGENTIC_MODE=true`). Prompts may contain
+> normal code such as `;`, `&&`, `$()` and `..`. The classic message-content filter
+> is deliberately skipped. Preserve SDK allow and deny lists, `can_use_tool`
+> path and secret checks, `check_bash_directory_boundary` and the OS sandbox
+> where supported. Keep `SANDBOX_ENABLED` on.
 
 > **Windows:** the Claude CLI's OS sandbox runs on macOS, Linux and WSL2 only.
 > On native Windows `SANDBOX_ENABLED=true` has no effect — the CLI prints
@@ -83,9 +78,9 @@ process tree on Windows CLI versions without command-termination RPC support.
 
 ## Current Security Status
 
-All planned security features are implemented and active:
+The production configuration includes these controls.
 
-- Telegram ID whitelist authentication (fail-closed on an empty list)
+- Telegram ID whitelist authentication (fail-closed on an empty production list)
 - Rate limiting with token bucket algorithm (request and cost-based)
 - Input validation with path traversal, command injection, and zip bomb protection (classic mode — see the agentic-mode note above)
 - Directory isolation with approved directory boundaries
@@ -110,12 +105,13 @@ ALLOWED_USERS=123456789,987654321  # Telegram user IDs
 
 ### Webhook Security Settings
 
+Set private secrets for the providers in use before enabling the API server.
 ```bash
 # GitHub webhook signature verification
-GITHUB_WEBHOOK_SECRET=your-github-webhook-secret
+GITHUB_WEBHOOK_SECRET=
 
 # Generic webhook Bearer token
-WEBHOOK_API_SECRET=your-api-secret
+WEBHOOK_API_SECRET=
 
 # API server (required for webhooks)
 ENABLE_API_SERVER=true
@@ -186,8 +182,8 @@ ENVIRONMENT=production  # Enables strict security defaults
 ### For Developers
 
 1. **Never Commit Secrets** -- use `.gitignore` for `.env`, `*.key`, `*.pem`
-2. **Use Type Safety** -- all functions must have type hints (`mypy --strict`)
-3. **Validate All Inputs** -- use `SecurityValidator` for user-provided paths and commands
+2. **Use Type Safety** -- annotate every function and run [the project type check](docs/development.md#code-style). Use `poetry run mypy --strict src` for additional diagnostics.
+3. **Validate Operations** -- use `SecurityValidator` for paths and the [Bash boundary checks](docs/tools.md#security-layers) for commands.
 4. **Log Security Events** -- use structlog with `violation_type` and `user_id` context
 
 ## Threat Model
