@@ -41,25 +41,11 @@ def load_config(
 
     # Determine environment.
     #
-    # The default is "production" because every difference between the profiles
-    # is a *relaxation*: DevelopmentConfig turns on development_mode (which opens
-    # FastAPI's /docs, drops the security middleware's fail-closed behaviour and
-    # unlocks the ALLOW_ALL_USERS path), debug logging, and a 10x looser rate
-    # limit. A deployment that simply never set ENVIRONMENT must not silently get
-    # the loosest profile.
+    # Default to production for stricter security and rate limits. The
+    # development profile enables development_mode and debug logging by default.
+    # FastAPI's /docs is controlled independently by API_DOCS_ENABLED.
     env = env or os.getenv("ENVIRONMENT", "production")
     logger.info("Loading configuration", environment=env)
-    if env == "development":
-        logger.warning(
-            "Development environment active — security settings are relaxed",
-            relaxations=[
-                "development_mode=True (API /docs exposed, ALLOW_ALL_USERS honoured)",
-                "debug=True, log_level=DEBUG",
-                f"rate_limit_requests={DevelopmentConfig.rate_limit_requests}",
-                f"claude_timeout_seconds={DevelopmentConfig.claude_timeout_seconds}",
-            ],
-        )
-
     try:
         # Debug: Log key environment variables before Settings creation
         logger.debug(
@@ -79,6 +65,18 @@ def load_config(
 
         # Validate configuration
         _validate_config(settings)
+
+        if env == "development":
+            logger.warning(
+                "Development environment active — review security settings",
+                development_mode=settings.development_mode,
+                allow_all_users=settings.allow_all_users,
+                api_docs_enabled=settings.api_docs_enabled,
+                debug=settings.debug,
+                log_level=settings.log_level,
+                rate_limit_requests=settings.rate_limit_requests,
+                claude_timeout_seconds=settings.claude_timeout_seconds,
+            )
 
         logger.info(
             "Configuration loaded successfully",

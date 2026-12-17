@@ -21,7 +21,6 @@ src/bot/features/file_handler.py: [var-annotated] Need type annotation for "lang
 src/bot/features/file_handler.py: [var-annotated] Need type annotation for "test_files" (hint: "test_files: list[<type>] = ...")
 src/bot/features/registry.py: [no-untyped-def] Function is missing a return type annotation
 src/bot/features/registry.py: [no-untyped-def] Function is missing a return type annotation
-src/bot/features/voice_handler.py: [import-not-found] Cannot find implementation or library stub for module named "mistralai"
 src/bot/handlers/callback.py: [assignment] Incompatible types in assignment (expression has type "Any | None", variable has type "AuditLogger")
 src/bot/handlers/callback.py: [assignment] Incompatible types in assignment (expression has type "Any | None", variable has type "ClaudeIntegration")
 src/bot/handlers/callback.py: [assignment] Incompatible types in assignment (expression has type "Any | None", variable has type "ClaudeIntegration")

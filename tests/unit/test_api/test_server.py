@@ -2,7 +2,9 @@
 
 import hashlib
 import hmac
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +16,7 @@ from src.api.server import (
     recover_unprocessed_webhooks,
     retry_pending_webhooks,
 )
+from src.config import load_config
 from src.events.bus import EventBus
 from src.events.types import WebhookEvent
 from src.storage.facade import Storage
@@ -44,6 +47,35 @@ def make_settings(**overrides):  # type: ignore[no-untyped-def]
     )
     settings.debug = False
     return settings
+
+
+@pytest.mark.parametrize(
+    ("api_docs", "expected_status"), [(None, 404), ("false", 404), ("true", 200)]
+)
+def test_development_api_docs_follow_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    api_docs: str | None,
+    expected_status: int,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test_token")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "test_bot")
+    monkeypatch.setenv("APPROVED_DIRECTORY", str(tmp_path))
+    if api_docs is None:
+        monkeypatch.delenv("API_DOCS_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("API_DOCS_ENABLED", api_docs)
+    config_file = tmp_path / ".env"
+    config_file.touch()
+
+    with patch("src.config.loader.logger") as logger:
+        settings = load_config(config_file=config_file)
+
+    with TestClient(create_api_app(EventBus(), settings)) as client:
+        assert client.get("/docs").status_code == expected_status
+    logger.warning.assert_called_once()
+    assert logger.warning.call_args.kwargs["api_docs_enabled"] is (api_docs == "true")
 
 
 class TestWebhookAPI:
@@ -400,10 +432,20 @@ async def test_orphaned_webhook_claims_exhaust_budget_without_handler(
 
 
 async def test_replayed_failure_does_not_double_count_and_inflight_keeps_lease(
-    tmp_path, migrated_db
+    tmp_path, migrated_db, monkeypatch
 ):
+    import src.api.server as api_server
+    import src.events.handlers as event_handlers
     from src.events.handlers import AgentHandler
     from src.events.types import webhook_inflight
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2000, 1, 1, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(api_server, "datetime", FrozenDateTime)
+    monkeypatch.setattr(event_handlers, "datetime", FrozenDateTime)
 
     storage = Storage(f"sqlite:///{migrated_db(tmp_path / 'claim.db')}")
     await storage.initialize()
@@ -419,7 +461,7 @@ async def test_replayed_failure_does_not_double_count_and_inflight_keeps_lease(
             payload={},
         )
         assert await recover_unprocessed_webhooks(db, bus) == 1
-        # Zero backoff does not make a live claim eligible before its grace.
+        # A live in-memory claim survives a sweep even after its grace period.
         assert await retry_pending_webhooks(db, bus, base_delay_seconds=0) == 0
         assert (
             await retry_pending_webhooks(

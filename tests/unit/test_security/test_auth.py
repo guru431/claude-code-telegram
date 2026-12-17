@@ -1,6 +1,7 @@
 """Tests for authentication system."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
 
@@ -109,9 +110,14 @@ class TestAuthenticationManager:
         assert result is False
         assert not auth_manager.is_authenticated(999)
 
-    async def test_session_management(self, auth_manager):
+    async def test_session_management(self, auth_manager, monkeypatch):
         """Test session creation and management."""
         user_id = 123
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        refreshed = started + timedelta(seconds=1)
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = started
+        monkeypatch.setattr("src.security.auth.datetime", clock)
 
         # Authenticate user
         await auth_manager.authenticate_user(user_id)
@@ -120,12 +126,13 @@ class TestAuthenticationManager:
         session = auth_manager.get_session(user_id)
         assert session is not None
         assert session.user_id == user_id
+        assert session.last_activity == started
 
         # Refresh session
-        old_activity = session.last_activity
+        clock.now.return_value = refreshed
         result = auth_manager.refresh_session(user_id)
         assert result is True
-        assert session.last_activity > old_activity
+        assert session.last_activity == refreshed
 
         # End session
         auth_manager.end_session(user_id)

@@ -870,7 +870,7 @@ class AuditLogRepository:
                 """
                 SELECT * FROM audit_log
                 WHERE user_id = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT ?
             """,
                 (user_id, limit),
@@ -885,7 +885,7 @@ class AuditLogRepository:
                 """
                 SELECT * FROM audit_log
                 WHERE datetime(timestamp) > datetime('now', '-' || ? || ' hours')
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
             """,
                 (hours,),
             )

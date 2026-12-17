@@ -244,16 +244,11 @@ class TestInMemoryAuditStorage:
         assert violations[0].event_type == "security_violation"
 
     async def test_events_sorted_by_timestamp(self, storage):
-        """Test that events are returned sorted by timestamp (newest first)."""
-        # Store events with different timestamps
-        times = [
-            datetime.now(UTC) - timedelta(hours=2),
-            datetime.now(UTC) - timedelta(hours=1),
-            datetime.now(UTC),
-        ]
-
-        # Store in random order
-        for i, timestamp in enumerate([times[1], times[2], times[0]]):
+        """Sort newest first and prefer later inserts when timestamps match."""
+        latest = datetime(2026, 1, 1, tzinfo=UTC)
+        older = latest - timedelta(hours=1)
+        oldest = latest - timedelta(hours=2)
+        for i, timestamp in enumerate([older, latest, oldest, latest]):
             event = AuditEvent(
                 timestamp=timestamp,
                 user_id=i,
@@ -265,10 +260,7 @@ class TestInMemoryAuditStorage:
 
         events = await storage.get_events()
 
-        # Should be sorted newest first
-        assert events[0].timestamp == times[2]  # Most recent
-        assert events[1].timestamp == times[1]
-        assert events[2].timestamp == times[0]  # Oldest
+        assert [event.user_id for event in events] == [3, 1, 0, 2]
 
 
 class TestAuditLogger:
@@ -587,6 +579,24 @@ class TestSQLiteAuditStorage:
         assert len(events) == 1
         assert events[0].risk_level == "low"
         assert events[0].session_id is None
+
+    async def test_latest_audit_event_wins_at_equal_timestamps(self, sqlite_storage):
+        timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+        for event_type in ("first", "second"):
+            await sqlite_storage.store_event(
+                AuditEvent(
+                    timestamp=timestamp,
+                    user_id=123,
+                    event_type=event_type,
+                    success=True,
+                    details={},
+                )
+            )
+
+        events = await sqlite_storage.get_events(user_id=123, limit=1)
+        history = await sqlite_storage.storage.audit.get_user_audit_log(123, limit=1)
+        assert [event.event_type for event in events] == ["second"]
+        assert [event.event_type for event in history] == ["second"]
 
     async def test_dashboard_reports_real_risk_levels(self, sqlite_storage):
         """Risk distribution is no longer flattened to {"low": N}."""

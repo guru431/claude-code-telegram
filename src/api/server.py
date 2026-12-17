@@ -15,7 +15,12 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from ..config.settings import Settings
 from ..events.bus import EventBus
-from ..events.types import MAX_WEBHOOK_ATTEMPTS, WebhookEvent, webhook_inflight
+from ..events.types import (
+    MAX_WEBHOOK_ATTEMPTS,
+    WebhookEvent,
+    next_webhook_attempt_stamp,
+    webhook_inflight,
+)
 from ..storage.database import DatabaseManager
 from .auth import verify_github_signature, verify_shared_secret
 
@@ -274,8 +279,8 @@ async def _claim_and_replay(
             continue
         inflight.add(delivery_id)
         published = False
-        stamp = datetime.now(UTC).isoformat()
         try:
+            stamp = next_webhook_attempt_stamp(datetime.now(UTC), row["stamp"])
             claimed = await _claim_delivery(db_manager, row, stamp)
             if not claimed:
                 continue

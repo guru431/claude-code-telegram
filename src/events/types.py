@@ -1,6 +1,7 @@
 """Concrete event types for the event bus."""
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from weakref import WeakKeyDictionary
@@ -14,6 +15,16 @@ _webhook_inflight: WeakKeyDictionary[EventBus, set[str]] = WeakKeyDictionary()
 def webhook_inflight(bus: EventBus) -> set[str]:
     """Deliveries currently queued or executing on this process's event bus."""
     return _webhook_inflight.setdefault(bus, set())
+
+
+def next_webhook_attempt_stamp(now: datetime, previous: str | None) -> str:
+    """Advance the persisted attempt stamp even when the clock repeats."""
+    if previous is not None:
+        previous_time = datetime.fromisoformat(previous)
+        if previous_time.tzinfo is None:
+            previous_time = previous_time.replace(tzinfo=UTC)
+        now = max(now, previous_time + timedelta(microseconds=1))
+    return now.astimezone(UTC).isoformat()
 
 
 @dataclass

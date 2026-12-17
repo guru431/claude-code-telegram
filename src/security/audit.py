@@ -121,11 +121,11 @@ class InMemoryAuditStorage(AuditStorage):
         if end_time is not None:
             filtered_events = [e for e in filtered_events if e.timestamp <= end_time]
 
-        # Sort by timestamp (newest first) and limit. ``sorted`` copies: with no
-        # filter ``filtered_events`` is ``self.events`` itself, and sorting that
-        # in place left the store newest-first, so the next trim in
-        # ``store_event`` (which keeps the tail) dropped the newest events.
-        return sorted(filtered_events, key=lambda e: e.timestamp, reverse=True)[:limit]
+        # Stable sorting preserves newest insertion first for equal timestamps.
+        newest_first = sorted(
+            reversed(filtered_events), key=lambda event: event.timestamp, reverse=True
+        )
+        return newest_first[:limit]
 
     async def get_security_violations(
         self,
@@ -223,7 +223,7 @@ class SQLiteAuditStorage(AuditStorage):
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = (
             f"SELECT * FROM audit_log {where} "
-            "ORDER BY timestamp DESC LIMIT ?"  # noqa: S608 — clauses are static
+            "ORDER BY timestamp DESC, id DESC LIMIT ?"  # noqa: S608 — clauses are static
         )
         params.append(limit)
 

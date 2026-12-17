@@ -24,6 +24,7 @@ from .types import (
     AgentResponseEvent,
     ScheduledEvent,
     WebhookEvent,
+    next_webhook_attempt_stamp,
     webhook_inflight,
 )
 
@@ -390,8 +391,8 @@ class AgentHandler:
         """
         if not self.db_manager or not delivery_id:
             return 0, False
-        now = datetime.now(UTC).isoformat()
         try:
+            failure_stamp = next_webhook_attempt_stamp(datetime.now(UTC), stamp)
             async with self.db_manager.get_connection() as conn:
                 # Increment and read the new attempts count atomically via
                 # RETURNING (SQLite 3.35+) so a concurrent retry sweep can't read
@@ -404,7 +405,7 @@ class AgentHandler:
                     (
                         0 if attempt_recorded else 1,
                         error[:1000],
-                        now,
+                        failure_stamp,
                         delivery_id,
                         stamp,
                     ),
@@ -418,7 +419,7 @@ class AgentHandler:
                     await conn.execute(
                         "UPDATE webhook_events SET processed = 2 "
                         "WHERE delivery_id = ? AND processed=0 AND last_attempt_at=?",
-                        (delivery_id, now),
+                        (delivery_id, failure_stamp),
                     )
                 await conn.commit()
                 return attempts, dead
