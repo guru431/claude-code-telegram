@@ -105,7 +105,7 @@ def test_conversation_response_is_html_with_safe_truncation():
     assert content.count("<pre>") == content.count("</pre>")
 
 
-async def test_export_count_matches_storage_rows():
+async def test_export_counts_messages_and_storage_turns_separately():
     now = datetime(2026, 11, 1, tzinfo=UTC)
     storage = MagicMock()
     storage.sessions.get_session = AsyncMock(
@@ -131,9 +131,11 @@ async def test_export_count_matches_storage_rows():
         (await exporter.export_session(1, "one", ExportFormat.JSON)).content
     )
     assert len(result["messages"]) == 2
-    assert result["session"]["message_count"] == 1
+    assert result["session"]["message_count"] == len(result["messages"])
+    assert result["session"]["turn_count"] == 1
     markdown = (await exporter.export_session(1, "one")).content
-    assert "**Message Count:** 1" in markdown
+    assert "**Message Count:** 2" in markdown
+    assert "**Turn Count:** 1" in markdown
 
 
 @pytest.mark.parametrize("data", [None, ""])

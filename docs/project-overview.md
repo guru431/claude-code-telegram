@@ -32,7 +32,7 @@ The bot connects Telegram to Claude Code and, optionally, Codex. Users can chat 
 - Project quick-switching with visual selection
 - Inline keyboards for common actions
 - Git status integration
-- Session export in multiple formats
+- Session export in Markdown, HTML and JSON. In JSON, `message_count` counts entries in `messages`. Use `turn_count` for the number of stored prompt and response pairs, including prompts without a reply. Earlier exports used `message_count` for this value.
 
 ### Event-Driven Platform
 - **Event Bus**: Async pub/sub system with typed event subscriptions
@@ -97,6 +97,7 @@ The [FastMCP stdio server](../src/mcp/telegram_server.py) validates `send_image_
 - APScheduler persists cron jobs in SQLite and publishes scheduled events to `handle_scheduled()`. Both routes use `AUTOMATION_AGENT`, [AUTOMATION_USER_ID](../src/utils/constants.py) (`-1`) and `AUTOMATION_MAX_COST_PER_DAY`. With `ephemeral=True`, costs are recorded and the prompt and response go in audit JSON. No session foreign key is needed. The run consumes no slot in `max_sessions_per_user` and cannot evict the owner's sessions. All automated Codex runs have [read-only tools](configuration.md#codex).
 - An `AgentResponseEvent` reaches `NotificationService`. It redacts and persists chunks in SQLite `notification_outbox` per event and chat **before** queueing. It checkpoints each successful send and removes the row only after the last chunk. A crash between acceptance and checkpointing can repeat the last chunk.
 - After transient retries run out, delivery becomes due again in five minutes. Startup resumes from the first unconfirmed chunk. Permanent failures retain a diagnostic row and are excluded from retries. A shutdown timeout makes interrupted deliveries eligible for retry.
+- Without SQLite, the notification service holds up to 256 queued responses. If that queue fills, it rejects the incoming response and logs its event ID. The sender limits concurrent delivery tasks to 16.
 
 ### Shutdown
 

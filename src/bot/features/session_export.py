@@ -97,7 +97,7 @@ class SessionExporter:
             "user_id": session_model.user_id,
             "created_at": session_model.created_at,
             "updated_at": session_model.last_used,
-            "message_count": len(message_models),
+            "turn_count": len(message_models),
             "truncated": truncated,
             "provider": session_provider(session_id),
         }
@@ -122,6 +122,7 @@ class SessionExporter:
                         or session_provider(session_id),
                     }
                 )
+        session["message_count"] = len(messages)
 
         # Export based on format
         if format == ExportFormat.MARKDOWN:
@@ -179,6 +180,7 @@ class SessionExporter:
         if session.get("updated_at"):
             lines.append(f"**Last Updated:** {_iso(session['updated_at'])}")
         lines.append(f"**Message Count:** {session['message_count']}")
+        lines.append(f"**Turn Count:** {session['turn_count']}")
         if session.get("truncated"):
             lines.append(
                 f"**History range:** Latest {MAX_SESSION_LENGTH} turns. Earlier history omitted."
@@ -187,23 +189,18 @@ class SessionExporter:
 
         # Messages
         for msg in messages:
-            timestamp = _iso(msg.get("created_at"))
-            role = (
-                "You"
-                if msg["role"] == "user"
-                else (
-                    "Codex"
-                    if msg.get("provider", session.get("provider")) == "codex"
-                    else "Claude"
-                )
-            )
-            content = msg["content"]
-
-            lines.append(f"### {role} - {timestamp}")
-            lines.append(f"\n{content}\n")
+            lines.append(self._message_heading(msg))
+            lines.append(f"\n{msg['content']}\n")
             lines.append("---\n")
 
         return "\n".join(lines)
+
+    @staticmethod
+    def _message_heading(msg: dict) -> str:
+        role = "You"
+        if msg["role"] == "assistant":
+            role = "Codex" if msg["provider"] == "codex" else "Claude"
+        return f"### {role} - {_iso(msg.get('created_at'))}"
 
     async def _export_json(self, session: dict, messages: list) -> str:
         """Export session as JSON.
@@ -225,6 +222,7 @@ class SessionExporter:
                 "created_at": _iso(session.get("created_at")),
                 "updated_at": _iso(session.get("updated_at")),
                 "message_count": session["message_count"],
+                "turn_count": session["turn_count"],
                 "truncated": session.get("truncated", False),
                 "provider": session.get("provider", "claude"),
             },
@@ -260,9 +258,13 @@ class SessionExporter:
         Returns:
             HTML formatted content
         """
-        # Convert markdown content to HTML-safe format
-        markdown_content = await self._export_markdown(session, messages)
-        html_content = self._markdown_to_html(markdown_content)
+        # Only the exporter's own headings and separators define the outline.
+        blocks = [self._markdown_to_html(await self._export_markdown(session, []))]
+        for msg in messages:
+            blocks.append(self._markdown_to_html(self._message_heading(msg)))
+            blocks.append(self._markdown_to_html(msg["content"], structure=False))
+            blocks.append("<hr>")
+        html_content = "\n".join(blocks)
 
         # HTML template. The session id is escaped just in case it ever
         # contains chars outside of [0-9a-f-] (legacy data, manual edits).
@@ -351,7 +353,7 @@ class SessionExporter:
 
         return template
 
-    def _markdown_to_html(self, markdown: str) -> str:
+    def _markdown_to_html(self, markdown: str, *, structure: bool = True) -> str:
         """Convert markdown to HTML.
 
         Simple conversion for basic markdown elements. We HTML-escape the
@@ -382,8 +384,8 @@ class SessionExporter:
         blocks = []
         paragraph: list[str] = []
         for line in markdown.splitlines():
-            heading = re.fullmatch(r"(#{1,3}) (.*)", line)
-            rule = line.strip() == "---"
+            heading = re.fullmatch(r"(#{1,3}) (.*)", line) if structure else None
+            rule = structure and line.strip() == "---"
             if line.strip() and heading is None and not rule:
                 paragraph.append(line)
                 continue

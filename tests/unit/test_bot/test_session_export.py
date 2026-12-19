@@ -70,8 +70,8 @@ async def test_html_session_export_keeps_blocks_and_escapes_contents() -> None:
     exporter.storage.messages.get_session_messages.return_value = [
         SimpleNamespace(
             message_id=1,
-            prompt="A < B",
-            response="**Yes**",
+            prompt="A < B\n\n# note",
+            response="**Yes**\n\n---\n### example",
             timestamp=None,
             provider="claude",
         ),
@@ -84,3 +84,7 @@ async def test_html_session_export_keeps_blocks_and_escapes_contents() -> None:
     assert "<hr>\n<h3>Claude - " in exported.content
     assert "<p>A &lt; B</p>" in exported.content
     assert "<p><strong>Yes</strong></p>" in exported.content
+    assert "<p># note</p>" in exported.content
+    assert "### example" in exported.content
+    assert exported.content.count("<h1>") == 1
+    assert exported.content.count("<h3>") == 2
