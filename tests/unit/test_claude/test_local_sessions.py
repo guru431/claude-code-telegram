@@ -1,6 +1,7 @@
 """Tests for reading session previews out of Claude's JSONL transcripts."""
 
 import json
+from io import BytesIO
 from pathlib import Path
 
 from src.claude import local_sessions
@@ -40,6 +41,22 @@ def _tool_result(output: str) -> dict:
             ],
         },
     }
+
+
+def test_head_scan_honors_both_byte_limits(monkeypatch, tmp_path):
+    requests = []
+
+    class Transcript(BytesIO):
+        def readline(self, size=-1):
+            requests.append((self.tell(), size))
+            return super().readline(size)
+
+    stream = Transcript(b"x" * 1000)
+    monkeypatch.setattr(local_sessions, "_HEAD_SCAN_BYTES", 25)
+    monkeypatch.setattr(local_sessions, "_MAX_LINE_BYTES", 9)
+    monkeypatch.setattr(local_sessions, "open", lambda *_: stream, raising=False)
+    assert local_sessions._parse_session_head(tmp_path / "session.jsonl") is None
+    assert requests == [(0, 10), (10, 10), (20, 5)]
 
 
 class TestParseSessionTail:

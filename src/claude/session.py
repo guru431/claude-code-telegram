@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 import structlog
 
 from ..config.settings import Settings
+from ..projects.registry import canonical_path_key
 from .sdk_integration import ClaudeResponse
 
 logger = structlog.get_logger()
@@ -236,10 +237,10 @@ class SessionManager:
         return new_session
 
     def _can_resume(self, session: ClaudeSession, project_path: Path) -> bool:
-        return (
-            not session.is_expired(self.config.session_timeout_hours)
-            and session.project_path.resolve() == project_path.resolve()
-        )
+        if session.is_expired(self.config.session_timeout_hours):
+            return False
+        stored_key = canonical_path_key(session.project_path.resolve())
+        return stored_key == canonical_path_key(project_path.resolve())
 
     async def update_session(
         self, session: ClaudeSession, response: ClaudeResponse

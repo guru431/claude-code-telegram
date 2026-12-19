@@ -87,6 +87,18 @@ async def test_router_discards_stale_id_on_switch_and_enforces_token_budget(
     claude.run_command.assert_not_called()
 
 
+@pytest.mark.parametrize("method", ["initialize", "config/read", "turn/start"])
+async def test_codex_rpc_timeout_identifies_request(tmp_path, monkeypatch, method):
+    rpc = CodexRPC(["codex"], tmp_path, {})
+    rpc.send = AsyncMock()
+    wait = AsyncMock(side_effect=asyncio.TimeoutError)
+    monkeypatch.setattr(asyncio, "wait_for", wait)
+    with pytest.raises(ClaudeProcessError, match=method):
+        await rpc.request(method)
+    assert not rpc.pending
+    assert (wait.await_args.kwargs["timeout"] > 60) == (method != "turn/start")
+
+
 async def test_codex_rpc_reads_reply_after_notification_burst(tmp_path):
     """A consumer awaiting interrupt must not block stdout's reply reader."""
     rpc = CodexRPC(["codex"], tmp_path, {})
@@ -324,6 +336,25 @@ async def test_stop_skips_pending_tool_and_counts_already_received_usage(
     assert result.interrupted
     assert result.token_usage["inputTokens"] == 23
     edit.assert_not_awaited()
+    assert FakeRPC.instance.replies[0]["id"] == 1
+    assert FakeRPC.instance.replies[0]["result"]["success"] is False
+
+
+async def test_stop_during_tool_replies_before_closing(manager, monkeypatch, tmp_path):
+    stop = asyncio.Event()
+
+    async def interrupted(*args):
+        stop.set()
+        return {"success": False, "contentItems": []}
+
+    monkeypatch.setattr(ProjectTools, "call", interrupted)
+    call = dict(event("item/tool/call", tool="read_file", arguments={}), id=7)
+    monkeypatch.setattr(FakeRPC, "events_to_send", [call])
+    result = await manager.execute_command("test", tmp_path, interrupt_event=stop)
+    assert result.interrupted
+    assert len(FakeRPC.instance.replies) == 1
+    assert FakeRPC.instance.replies[0]["id"] == 7
+    assert FakeRPC.instance.replies[0]["result"]["success"] is False
 
 
 def event(method, **params):

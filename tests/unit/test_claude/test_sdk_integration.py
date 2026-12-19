@@ -18,6 +18,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk._errors import MessageParseError
 from claude_agent_sdk.types import StreamEvent
 
+from src.agents.requests import run_cost_limit
 from src.claude.sdk_integration import (
     ClaudeResponse,
     ClaudeSDKManager,
@@ -385,6 +386,42 @@ class TestClaudeSDKManager:
         # next message continue it.
         assert excinfo.value.session_id == "sess-timed-out"
 
+    @pytest.mark.parametrize("stop", [True, False])
+    async def test_stream_cleanup_error_preserves_partial_answer(
+        self, sdk_manager, stop
+    ):
+        from src.claude.exceptions import ClaudeTimeoutError
+
+        interrupt = asyncio.Event()
+        client = _mock_client()
+
+        async def receive():
+            yield _make_assistant_message("partial")
+            if stop:
+                interrupt.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise OSError("stream closed")
+
+        client._query.receive_messages = receive
+        if not stop:
+            sdk_manager.config = sdk_manager.config.model_copy(
+                update={"claude_timeout_seconds": 0.05}
+            )
+        with patch("src.claude.sdk_integration.ClaudeSDKClient", return_value=client):
+            run = sdk_manager.execute_command(
+                "hello", Path("/test"), interrupt_event=interrupt
+            )
+            if stop:
+                result = await run
+                assert result.interrupted and result.content == "partial"
+            else:
+                with pytest.raises(ClaudeTimeoutError) as error:
+                    await run
+                assert error.value.partial_content == "partial"
+        client.disconnect.assert_awaited_once()
+
     async def test_external_cancel_stops_run_task(self, sdk_manager):
         """Cancelling the caller (bot shutdown) must not leave the shielded
         client run going in the background: it is cancelled, its teardown
@@ -527,7 +564,10 @@ class TestClaudeSDKManager:
         assert len(captured_options) == 1
         assert captured_options[0].resume == "existing-session-id"
 
-    async def test_execute_command_passes_max_budget_usd(self, sdk_manager, config):
+    @pytest.mark.parametrize("budget", [None, 0.0])
+    async def test_execute_command_passes_max_budget_usd(
+        self, sdk_manager, config, budget
+    ):
         """Test that max_budget_usd is passed from config to ClaudeAgentOptions."""
         captured_options = []
         mock_factory = _mock_client_factory(
@@ -536,16 +576,19 @@ class TestClaudeSDKManager:
             capture_options=captured_options,
         )
 
-        with patch(
-            "src.claude.sdk_integration.ClaudeSDKClient", side_effect=mock_factory
-        ):
-            await sdk_manager.execute_command(
-                prompt="Test prompt",
-                working_directory=Path("/test"),
-            )
+        token = run_cost_limit.set(budget)
+        try:
+            with patch(
+                "src.claude.sdk_integration.ClaudeSDKClient", side_effect=mock_factory
+            ):
+                await sdk_manager.execute_command("Test prompt", Path("/test"))
+        finally:
+            run_cost_limit.reset(token)
 
         assert len(captured_options) == 1
-        assert captured_options[0].max_budget_usd == config.claude_max_cost_per_request
+        assert captured_options[0].max_budget_usd == (
+            config.claude_max_cost_per_request if budget is None else budget
+        )
 
     async def test_execute_command_no_resume_for_new_session(self, sdk_manager):
         """Test that resume is not set for new sessions."""

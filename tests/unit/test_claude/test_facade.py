@@ -136,11 +136,13 @@ async def test_resume_matches_resolved_project_paths(
     """Stored aliases identify the same project in both resume entry points."""
     project = tmp_path / "project"
     project.mkdir()
-    alias = project / ".." / "project"
+    alias = project / ".." / "PROJECT"
+    monkeypatch.setattr("src.projects.registry._CASE_INSENSITIVE_FS", True)
     now = datetime(2026, 10, 30, tzinfo=UTC)
     session = ClaudeSession("existing", 123, alias, now, now)
     monkeypatch.setattr(ClaudeSession, "is_expired", lambda *_: False)
     await session_manager.storage.save_session(session)
+    assert session_manager._can_resume(session, project)
 
     if continue_explicitly:
         with patch.object(facade, "run_command") as run:
@@ -151,6 +153,31 @@ async def test_resume_matches_resolved_project_paths(
         found = await facade._find_resumable_session(123, project)
         assert found is not None
         assert found.session_id == "existing"
+
+
+@pytest.mark.parametrize(
+    "error_type,session_id,keep",
+    [("failed", "unusable", False), ("timeout", "", False), ("timeout", "new", True)],
+)
+async def test_failed_fresh_retry_keeps_only_resumable_timeouts(
+    facade, session_manager, tmp_path, error_type, session_id, keep
+):
+    response = _make_mock_response(session_id)
+    response.is_error = True
+    response.error_type = error_type
+    with (
+        patch.object(
+            facade, "_execute", side_effect=[RuntimeError("session expired"), response]
+        ) as execute,
+        patch.object(
+            session_manager, "update_session", wraps=session_manager.update_session
+        ) as update,
+    ):
+        result = await facade.run_command("hello", tmp_path, 123, session_id="old")
+    assert result is response
+    assert execute.await_args.kwargs["continue_session"] is False
+    assert update.await_count == int(keep)
+    assert list(session_manager.active_sessions) == (["new"] if keep else [])
 
 
 class TestTimedOutSessionStaysResumable:

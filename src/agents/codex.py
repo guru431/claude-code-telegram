@@ -185,7 +185,10 @@ class CodexRPC:
         self.pending[request_id] = future
         try:
             await self.send({"id": request_id, "method": method, "params": params})
-            return await asyncio.wait_for(future, timeout=60)
+            timeout = 120 if method in {"initialize", "config/read"} else 60
+            return await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise ClaudeProcessError(f"Codex RPC timed out: {method}") from exc
         finally:
             self.pending.pop(request_id, None)
 
@@ -390,10 +393,14 @@ class CodexManager:
     async def _server_request(
         self,
         message: Dict[str, Any],
+        *,
+        interrupted: bool = False,
     ) -> Dict[str, Any]:
         method = message["method"]
         params = message.get("params", {})
-        handler = decision_handler.get()
+        handler = None if interrupted else decision_handler.get()
+        if method == "item/tool/call":
+            return {"success": False, "contentItems": []}
         if method == "item/tool/requestUserInput":
             return await handler("questions", params) if handler else {"answers": {}}
         if method == "item/permissions/requestApproval":
@@ -643,25 +650,22 @@ class CodexManager:
                 if params.get("threadId") not in (None, native_id):
                     continue
                 if "id" in event:
-                    if interrupt_event is not None and interrupt_event.is_set():
-                        status = "interrupted"
-                        return
-                    if method == "item/tool/call":
+                    stopping = interrupt_event is not None and interrupt_event.is_set()
+                    if method == "item/tool/call" and not stopping:
                         decision = await project_tools.call(
                             params.get("tool", ""), params.get("arguments", {})
                         )
-                        if interrupt_event is not None and interrupt_event.is_set():
-                            status = "interrupted"
-                            return
-                    elif method in {
-                        "item/commandExecution/requestApproval",
-                        "item/fileChange/requestApproval",
-                    }:
-                        # Native tools cannot bypass the application's guards.
-                        decision = {"decision": "decline"}
                     else:
-                        decision = await self._server_request(event)
+                        decision = await self._server_request(
+                            event, interrupted=stopping
+                        )
+                    if interrupt_event is not None and interrupt_event.is_set():
+                        status = "interrupted"
+                        if method == "item/tool/requestUserInput":
+                            decision = {"answers": {}}
                     await rpc.send({"id": event["id"], "result": decision})
+                    if status == "interrupted":
+                        return
                 elif method == "item/agentMessage/delta":
                     key = params.get("itemId", "answer")
                     delta = params.get("delta", "")

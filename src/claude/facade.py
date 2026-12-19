@@ -138,8 +138,7 @@ class ClaudeIntegration:
         # Execute command
         try:
             # Continue session if we have an existing session with a real ID
-            is_new = getattr(session, "is_new_session", False)
-            should_continue = not is_new and bool(session.session_id)
+            should_continue = not session.is_new_session and bool(session.session_id)
 
             # For new sessions, don't pass session_id to Claude Code
             claude_session_id = session.session_id if should_continue else None
@@ -205,8 +204,11 @@ class ClaudeIntegration:
                     raise
 
             response.ephemeral = ephemeral
-            if is_new and response.is_error and response.error_type != "timeout":
-                return response
+            # A failed resume may have replaced the original session. Keep a
+            # timed-out fresh run only if the backend gave us a resumable ID.
+            if session.is_new_session and response.is_error:
+                if response.error_type != "timeout" or not response.session_id:
+                    return response
             # Update session (assigns real session_id for new sessions)
             await self.session_manager.update_session(session, response)
 

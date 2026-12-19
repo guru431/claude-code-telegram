@@ -482,11 +482,15 @@ class ClaudeSDKManager:
                 sdk_env["ANTHROPIC_API_KEY"] = self.config.anthropic_api_key_str
 
             # Build Claude Agent options
+            budget = run_cost_limit.get()
             options = ClaudeAgentOptions(
                 max_turns=self.config.claude_max_turns,
                 model=self.config.claude_model or None,
-                max_budget_usd=run_cost_limit.get()
-                or self.config.claude_max_cost_per_request,
+                max_budget_usd=(
+                    budget
+                    if budget is not None
+                    else self.config.claude_max_cost_per_request
+                ),
                 cwd=str(working_directory),
                 allowed_tools=sdk_allowed_tools,
                 disallowed_tools=sdk_disallowed_tools,
@@ -662,55 +666,31 @@ class ClaudeSDKManager:
                 # Race the client against timeout and optional user interrupt.
                 run_task = asyncio.create_task(_run_client())
 
-                interrupt_watcher: Optional["asyncio.Task[None]"] = None
+                tasks: list[asyncio.Task[Any]] = [run_task]
                 if interrupt_event is not None:
+                    tasks.append(asyncio.create_task(interrupt_event.wait()))
 
-                    async def _cancel_on_interrupt() -> None:
-                        nonlocal interrupted
-                        await interrupt_event.wait()
-                        interrupted = True
-                        run_task.cancel()
-
-                    interrupt_watcher = asyncio.create_task(_cancel_on_interrupt())
-
-                # Note: asyncio.TimeoutError is intentionally NOT retried —
-                # it reflects a user-configured hard limit and propagates out.
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(run_task),
-                        timeout=self.config.claude_timeout_seconds,
-                    )
-                    break  # success — exit retry loop
-                except asyncio.CancelledError:
-                    if not interrupted:
-                        # External cancellation (e.g. bot shutdown): shield()
-                        # keeps run_task alive, so stop it and await its
-                        # teardown (client.disconnect) like the timeout branch,
-                        # then let the cancellation propagate. Nothing raised
-                        # by the teardown may replace the CancelledError.
-                        run_task.cancel()
-                        try:
-                            await run_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                        raise
-                    # Interrupt cancelled the task — wait for cleanup
                     try:
-                        await run_task
-                    except asyncio.CancelledError:
-                        pass
-                    break  # user interrupted — don't retry
-                except asyncio.TimeoutError:
-                    # shield() keeps run_task alive past wait_for's timeout, so
-                    # cancel it explicitly to avoid leaking the background task.
-                    run_task.cancel()
-                    try:
-                        await run_task
-                    except asyncio.CancelledError:
-                        pass
-                    if messages and isinstance(messages[-1], ResultMessage):
-                        break
-                    raise  # timeout — don't retry
+                        done, _ = await asyncio.wait(
+                            tasks,
+                            timeout=self.config.claude_timeout_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        # Decide what ended the run before cancelling it. A stream
+                        # error during cleanup must not replace Stop or timeout.
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    if run_task in done:
+                        run_task.result()
+                    elif done:
+                        interrupted = True
+                    elif not messages or not isinstance(messages[-1], ResultMessage):
+                        raise asyncio.TimeoutError
+                    break
                 except CLIConnectionError as exc:
                     # Only retry when NOTHING was received yet. Once any message
                     # has streamed in, the prompt reached Claude and tool calls
@@ -732,10 +712,6 @@ class ClaudeSDKManager:
                         )
                         continue
                     raise  # non-retryable, side effects possible, or exhausted
-                finally:
-                    if interrupt_watcher is not None:
-                        interrupt_watcher.cancel()
-                        await asyncio.gather(interrupt_watcher, return_exceptions=True)
             else:
                 if last_exc is not None:
                     raise last_exc
