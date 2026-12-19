@@ -22,6 +22,7 @@ from src.bot.handlers.message import (
     handle_text_message,
     handle_voice,
 )
+from src.bot.middleware.rate_limit import estimate_message_cost
 from src.config import create_test_config
 from src.security.rate_limiter import RateLimiter
 
@@ -35,6 +36,7 @@ def _claude_response(cost: float = 0.42, is_error: bool = False) -> SimpleNamesp
         cost=cost,
         content="done",
         is_error=is_error,
+        interrupted=False,
         error_type="error_max_turns" if is_error else None,
     )
 
@@ -47,6 +49,8 @@ def _make_message() -> MagicMock:
 
     message = MagicMock()
     message.message_id = 1
+    message.document = None
+    message.photo = None
     message.text = "please analyze this"
     message.caption = None
     message.reply_text = AsyncMock(return_value=progress_msg)
@@ -56,6 +60,7 @@ def _make_message() -> MagicMock:
 
 def _make_update(message: MagicMock) -> MagicMock:
     update = MagicMock()
+    update.callback_query = None
     update.effective_user.id = USER_ID
     update.message = message
     update.effective_message = message
@@ -158,6 +163,7 @@ async def test_text_success_charges_actual_cost(tmp_path, rate_limiter):
 
 async def _run_document(tmp_path, rate_limiter, run_command):
     message = _make_message()
+    message.text = None
     telegram_file = MagicMock()
     telegram_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"print(1)"))
     message.document = MagicMock()
@@ -167,7 +173,11 @@ async def _run_document(tmp_path, rate_limiter, run_command):
 
     update = _make_update(message)
     context = _make_context(tmp_path, rate_limiter, run_command)
+    reserve = AsyncMock(wraps=rate_limiter.reserve_cost)
+    rate_limiter.reserve_cost = reserve
     await handle_document(update, context)
+    reserve.assert_awaited_once_with(USER_ID, estimate_message_cost(update))
+    assert reserve.await_args.args[1] == pytest.approx(0.0052)
 
 
 async def test_document_run_failure_releases_reservation(tmp_path, rate_limiter):

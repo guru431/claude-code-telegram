@@ -77,6 +77,13 @@ def escape_html(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def code_block_html(escaped_code: str, language: str = "") -> str:
+    """Wrap already escaped code, accepting only a language identifier."""
+    if re.fullmatch(r"[a-zA-Z0-9_+#.-]+", language):
+        return f'<pre><code class="language-{language}">{escaped_code}</code></pre>'
+    return f"<pre><code>{escaped_code}</code></pre>"
+
+
 def tg_len(text: str) -> int:
     """Length as Telegram counts it: UTF-16 code units, not code points.
 
@@ -425,16 +432,11 @@ def markdown_to_telegram_html(text: str) -> str:
     # --- 1. Extract fenced code blocks ---
     def _replace_fenced(m: re.Match) -> str:  # type: ignore[type-arg]
         lang = (m.group(1) or "").strip()
-        code = m.group(2)
-        escaped_code = escape_html(code)
-        if lang:
-            html = f'<pre><code class="language-{escape_html(lang)}">{escaped_code}</code></pre>'
-        else:
-            html = f"<pre><code>{escaped_code}</code></pre>"
+        html = code_block_html(escape_html(m.group(2)), lang)
         return _make_placeholder(html, m.group(0))
 
     text = re.sub(
-        r"```([^\n`]*)\n(.*?)```",
+        r"```(?:([^\n`]*)\n)?(.*?)```",
         _replace_fenced,
         text,
         flags=re.DOTALL,

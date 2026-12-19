@@ -8,6 +8,7 @@ import structlog
 from telegram import Document, Update
 from telegram.ext import ContextTypes
 
+from ...agents.types import AgentResponse
 from ...claude.exceptions import (
     ClaudeError,
     ClaudeMCPError,
@@ -344,6 +345,29 @@ def _format_process_error(error_str: str) -> str:
     )
 
 
+def _format_run_response(
+    response: AgentResponse,
+    context: ContextTypes.DEFAULT_TYPE,
+    update: Update | None = None,
+) -> "list[FormattedMessage]":
+    """Format classic replies, including partial output from a stopped run."""
+    from ..utils.formatting import FormattedMessage, ResponseFormatter
+
+    if response.is_error and not response.interrupted:
+        detail = response.error_type or "Claude returned an error."
+        return [FormattedMessage(_format_error_message(detail), parse_mode="HTML")]
+
+    content = redact_secrets(response.content or "")
+    if response.interrupted:
+        content += "\n\n_(Interrupted by user)_"
+    messages = ResponseFormatter(context.bot_data["settings"]).format_claude_response(
+        content
+    )
+    if update is not None:
+        add_answer_file(context, update, messages, content)
+    return messages
+
+
 async def _send_formatted_messages(
     update: Update, formatted_messages: "list[FormattedMessage]"
 ) -> None:
@@ -589,27 +613,7 @@ async def handle_text_message(
             # Log interaction to storage
             await persist_interaction(storage, user_id, message_text, claude_response)
 
-            from ..utils.formatting import FormattedMessage, ResponseFormatter
-
-            if claude_response.is_error:
-                # The run did not raise but the SDK flagged an error; its
-                # content is empty or an error payload, so show the same
-                # explicit message the agentic path does instead of it.
-                formatted_messages = [
-                    FormattedMessage(
-                        _format_error_message(
-                            claude_response.error_type or "Claude returned an error."
-                        ),
-                        parse_mode="HTML",
-                    )
-                ]
-            else:
-                formatter = ResponseFormatter(settings)
-                # Redact secrets before the response leaves the bot — tool
-                # OUTPUT (e.g. a printenv dump) can land here.
-                response_content = redact_secrets(claude_response.content or "")
-                formatted_messages = formatter.format_claude_response(response_content)
-                add_answer_file(context, update, formatted_messages, response_content)
+            formatted_messages = _format_run_response(claude_response, context, update)
 
         except Exception as e:
             logger.error("Claude integration failed", error=str(e), user_id=user_id)
@@ -984,14 +988,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         # Hold budget for this run, sized from the actual upload; released in
         # the finally below on every path so a failure costs the user nothing.
-        # file_size is optional in Telegram; treat an absent size as 0 rather
-        # than dividing by None.
-        file_cost = _estimate_file_processing_cost(document.file_size or 0)
         reservation_id: Optional[str] = None
         actual_cost = 0.0
         if rate_limiter:
             reservation_id, reserve_error = await rate_limiter.reserve_cost(
-                user_id, file_cost
+                user_id, estimate_message_cost(update)
             )
             if reserve_error:
                 await claude_progress_msg.edit_text(
@@ -1025,22 +1026,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 context.bot_data.get("storage"), user_id, prompt, claude_response
             )
 
-            from ..utils.formatting import FormattedMessage, ResponseFormatter
-
-            if claude_response.is_error:
-                formatted_messages = [
-                    FormattedMessage(
-                        _format_error_message(
-                            claude_response.error_type or "Claude returned an error."
-                        ),
-                        parse_mode="HTML",
-                    )
-                ]
-            else:
-                formatter = ResponseFormatter(settings)
-                formatted_messages = formatter.format_claude_response(
-                    redact_secrets(claude_response.content or "")
-                )
+            formatted_messages = _format_run_response(claude_response, context)
 
             # Send responses first, then drop the progress message. Deleting it
             # up front left the except below editing an already-deleted message,
@@ -1065,7 +1051,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 user_id,
                 document,
                 "upload_processed",
-                success=not claude_response.is_error,
+                success=not claude_response.is_error
+                and not claude_response.interrupted,
             )
 
         except Exception as e:
@@ -1206,23 +1193,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     claude_response,
                 )
 
-                from ..utils.formatting import FormattedMessage, ResponseFormatter
-
-                if claude_response.is_error:
-                    formatted_messages = [
-                        FormattedMessage(
-                            _format_error_message(
-                                claude_response.error_type
-                                or "Claude returned an error."
-                            ),
-                            parse_mode="HTML",
-                        )
-                    ]
-                else:
-                    formatter = ResponseFormatter(settings)
-                    formatted_messages = formatter.format_claude_response(
-                        redact_secrets(claude_response.content or "")
-                    )
+                formatted_messages = _format_run_response(claude_response, context)
 
                 # Responses first, then drop the progress message: deleting it
                 # up front left the except below editing a message that no
@@ -1244,7 +1215,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     user_id,
                     "photo",
                     audit_args,
-                    success=not claude_response.is_error,
+                    success=not claude_response.is_error
+                    and not claude_response.interrupted,
                 )
 
             except Exception as e:
@@ -1406,22 +1378,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 claude_response,
             )
 
-            from ..utils.formatting import FormattedMessage, ResponseFormatter
-
-            if claude_response.is_error:
-                formatted_messages = [
-                    FormattedMessage(
-                        _format_error_message(
-                            claude_response.error_type or "Claude returned an error."
-                        ),
-                        parse_mode="HTML",
-                    )
-                ]
-            else:
-                formatter = ResponseFormatter(settings)
-                formatted_messages = formatter.format_claude_response(
-                    redact_secrets(claude_response.content or "")
-                )
+            formatted_messages = _format_run_response(claude_response, context)
 
             # Responses first, then drop the progress message: deleting it up
             # front left the except below editing a message that no longer
@@ -1444,7 +1401,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 user_id,
                 "voice",
                 audit_args,
-                success=not claude_response.is_error,
+                success=not claude_response.is_error
+                and not claude_response.interrupted,
             )
 
         except Exception as e:
@@ -1482,18 +1440,3 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             parse_mode="HTML",
         )
         await _audit_command(audit_logger, user_id, "voice", audit_args, success=False)
-
-
-def _estimate_file_processing_cost(file_size: Optional[int]) -> float:
-    """Estimate cost for processing uploaded file.
-
-    ``file_size`` is optional in Telegram; an unknown size estimates as 0 extra
-    rather than raising.
-    """
-    # Base cost for file handling
-    base_cost = 0.005
-
-    # Additional cost based on file size (per KB)
-    size_cost = ((file_size or 0) / 1024) * 0.0001
-
-    return base_cost + size_cost

@@ -91,10 +91,15 @@ class TestImagesAreSentExactlyOnce:
         )
 
         await orchestrator._deliver_response(
-            update, [FormattedMessage("A diagram.", parse_mode="HTML")], [svg]
+            update,
+            [FormattedMessage("A diagram.", parse_mode="HTML")],
+            [svg, _png(tmp_path, "preview.png")],
         )
 
         assert update.message.reply_document.await_count == 1
+        update.message.reply_photo.assert_awaited_once()
+        update.message.reply_text.assert_awaited_once()
+        assert update.message.reply_text.await_args.args[0] == "A diagram."
 
     async def test_caption_embedded_sends_no_separate_text(
         self, orchestrator, update, tmp_path

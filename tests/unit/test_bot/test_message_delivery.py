@@ -146,6 +146,42 @@ def _voice_features() -> MagicMock:
     return features
 
 
+@pytest.mark.parametrize("handler", [handle_text_message, handle_photo])
+async def test_interruption_preserves_answer_and_marks_audit_incomplete(
+    tmp_path, handler
+):
+    events = []
+    update = _make_update(events)
+    response = _claude_response()
+    response.interrupted = True
+    response.is_error = handler is handle_text_message
+    response.error_type = "no_result_message"
+    response.content = "partial <text>"
+    features = None
+    if handler is handle_photo:
+        update.message.photo = [MagicMock()]
+        features = _photo_features()
+    context = _make_context(tmp_path, AsyncMock(return_value=response), features)
+
+    await handler(update, context)
+
+    answer = _replies(events)[-1]
+    assert "partial &lt;text&gt;" in answer and "Interrupted by user" in answer
+    assert not context.bot_data["audit_logger"].log_command.await_args.kwargs["success"]
+
+
+async def test_classic_timeout_remembers_sdk_session(tmp_path):
+    from src.claude.exceptions import ClaudeTimeoutError
+
+    context = _make_context(
+        tmp_path, AsyncMock(side_effect=ClaudeTimeoutError("timeout", session_id="run"))
+    )
+    context.user_data["force_new_session"] = True
+    await handle_text_message(_make_update([]), context)
+    assert context.user_data["claude_session_id"] == "run"
+    assert not context.user_data["force_new_session"]
+
+
 async def test_text_progress_delete_failure_keeps_answer(tmp_path):
     events: list = []
     update = _make_update(events)

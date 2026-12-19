@@ -667,7 +667,10 @@ async def list_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         # Add navigation buttons if not at root
         keyboard = []
-        if current_dir != settings.approved_directory:
+        directory_root = (
+            _get_thread_project_root(settings, context) or settings.approved_directory
+        )
+        if current_dir != directory_root:
             keyboard.append(
                 [
                     InlineKeyboardButton("⬆️ Go Up", callback_data="cd:.."),

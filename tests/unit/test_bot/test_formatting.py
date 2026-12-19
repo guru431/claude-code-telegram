@@ -194,9 +194,10 @@ class TestResponseFormatter:
 
         assert msg.text.count("▓") + msg.text.count("░") == 10
 
-    def test_format_progress_message_no_percentage(self, formatter):
+    @pytest.mark.parametrize("percentage", [None, float("nan")])
+    def test_format_progress_message_no_percentage(self, formatter, percentage):
         """Test progress message without percentage."""
-        msg = formatter.format_progress_message("Loading")
+        msg = formatter.format_progress_message("Loading", percentage)
 
         assert "🔄" in msg.text
         assert "Loading" in msg.text
@@ -414,6 +415,14 @@ class TestMarkdownToTelegramHtml:
         assert "<pre>" in result
         assert "<code" in result
         assert "print" in result
+
+    def test_single_line_fence_preserves_literal_markup(self):
+        result = markdown_to_telegram_html("```*literal* <x>```")
+        assert result == "<pre><code>*literal* &lt;x&gt;</code></pre>"
+
+    def test_invalid_fence_language_has_no_attributes(self):
+        result = markdown_to_telegram_html('```py" title="other\ncheck()```')
+        assert result == "<pre><code>check()</code></pre>"
 
     def test_fenced_code_block_escapes_html(self):
         result = markdown_to_telegram_html("```\n<script>alert(1)</script>\n```")

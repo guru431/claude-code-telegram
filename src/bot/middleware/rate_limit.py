@@ -139,8 +139,11 @@ def estimate_message_cost(event: Any) -> float:
     message = event.effective_message
     message_text = (message.text or "") if message else ""
 
-    # Higher cost for file uploads, whose real work is not in the caption text.
-    if (message and message.document) or (message and message.photo):
+    if message and message.document:
+        # Telegram may omit the file size. Reserve the base amount in that case.
+        return 0.005 + (message.document.file_size or 0) / 1024 * 0.0001
+
+    if message and message.photo:
         return 0.01 + len(message_text) * 0.0001 + 0.05
 
     return estimate_prompt_cost(message_text)

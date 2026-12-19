@@ -1,5 +1,6 @@
 """Format bot responses for optimal display."""
 
+import math
 import re
 from dataclasses import dataclass
 from typing import List, Optional
@@ -8,6 +9,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ...config.settings import Settings
 from .html_format import (
+    code_block_html,
     escape_html,
     markdown_to_telegram_html,
     split_telegram_html,
@@ -123,10 +125,7 @@ class ResponseFormatter:
                 escaped_output = escaped_output[:amp]
             escaped_output += "\n... (output truncated)"
 
-        if language:
-            code_block = f'<pre><code class="language-{escape_html(language)}">{escaped_output}</code></pre>'
-        else:
-            code_block = f"<pre><code>{escaped_output}</code></pre>"
+        code_block = code_block_html(escaped_output, language)
 
         text = f"📄 <b>{escape_html(title)}</b>\n\n{code_block}"
 
@@ -161,7 +160,7 @@ class ResponseFormatter:
     ) -> FormattedMessage:
         """Format progress message with optional progress bar."""
         safe_msg = escape_html(message)
-        if percentage is not None:
+        if percentage is not None and math.isfinite(percentage):
             # Create simple progress bar; out-of-range input must not stretch it.
             percentage = min(max(percentage, 0.0), 100.0)
             filled = int(percentage / 10)
@@ -401,8 +400,4 @@ class CodeHighlighter:
         if not language and filename:
             language = cls.detect_language(filename)
 
-        escaped_code = escape_html(code)
-        if language:
-            return f'<pre><code class="language-{escape_html(language)}">{escaped_code}</code></pre>'
-        else:
-            return f"<pre><code>{escaped_code}</code></pre>"
+        return code_block_html(escape_html(code), language)
