@@ -464,6 +464,42 @@ class TestRejectionAuditIsAggregated:
         assert audit.log_auth_attempt.await_count == 2
         assert audit.log_auth_attempt.await_args.kwargs["suppressed_attempts"] == 4
 
+    async def test_sweep_records_suppressed_rejections_before_eviction(
+        self, mock_update, monkeypatch
+    ):
+        from datetime import UTC, datetime
+
+        from src.bot.middleware import auth as auth_mod
+        from src.security.audit import AuditLogger, InMemoryAuditStorage
+
+        now = datetime(2026, 12, 1, tzinfo=UTC)
+        monkeypatch.setattr(
+            "src.security.audit.datetime", MagicMock(now=lambda tz: now)
+        )
+
+        auth = MagicMock()
+        auth.is_authenticated.return_value = False
+        auth.authenticate_user = AsyncMock(return_value=False)
+        storage = InMemoryAuditStorage()
+        audit = AuditLogger(storage)
+        data = {"auth_manager": auth, "audit_logger": audit}
+        clock = MagicMock()
+        clock.monotonic.return_value = 120.0
+        monkeypatch.setattr(auth_mod, "time", clock)
+        monkeypatch.setattr(auth_mod, "_last_rejection_gc", 0.0)
+        current = mock_update.effective_user.id
+        other = current + 1
+        auth_mod._rejection_state.update({current: (1.0, 3), other: (1.0, 4)})
+        await auth_mod.auth_middleware(AsyncMock(), mock_update, data)
+
+        assert set(auth_mod._rejection_state) == {current}
+        events = await storage.get_events()
+        assert {e.user_id: e.details.get("suppressed_attempts") for e in events} == {
+            current: 3,
+            other: 4,
+        }
+        assert (await audit.get_security_dashboard())["authentication_failures"] == 8
+
     async def test_successful_auth_records_the_username(
         self, bot, mock_update, mock_context
     ):

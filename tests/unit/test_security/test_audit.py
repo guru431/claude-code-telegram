@@ -598,6 +598,70 @@ class TestSQLiteAuditStorage:
         assert [event.event_type for event in events] == ["second"]
         assert [event.event_type for event in history] == ["second"]
 
+    @pytest.mark.parametrize("sqlite", [True, False])
+    async def test_summary_and_dashboard_cover_the_entire_window(
+        self, sqlite_storage, sqlite, monkeypatch
+    ):
+        import json
+        from unittest.mock import Mock
+
+        now = datetime(2026, 12, 1, tzinfo=UTC)
+        monkeypatch.setattr("src.security.audit.datetime", Mock(now=lambda tz: now))
+        earlier = now - timedelta(hours=1)
+        violation = AuditEvent(
+            earlier,
+            1,
+            "security_violation",
+            False,
+            {"violation_type": "path"},
+            risk_level="high",
+        )
+        events = (
+            [violation] * 101
+            + [AuditEvent(now, 1, "command", True, {})] * 1000
+            + [
+                AuditEvent(
+                    earlier, 2, "auth_attempt", False, {"suppressed_attempts": 3}
+                )
+            ]
+        )
+        if sqlite:
+            async with sqlite_storage.storage.db_manager.get_connection() as conn:
+                await conn.executemany(
+                    "INSERT INTO audit_log (user_id, timestamp, event_type, success, "
+                    "risk_level, event_data) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        (
+                            e.user_id,
+                            e.timestamp,
+                            e.event_type,
+                            e.success,
+                            e.risk_level,
+                            json.dumps(e.details),
+                        )
+                        for e in events
+                    ),
+                )
+                await conn.commit()
+            storage = sqlite_storage
+        else:
+            storage = InMemoryAuditStorage()
+            storage.events = events
+        logger = AuditLogger(storage)
+        summary = await logger.get_user_activity_summary(1)
+        assert summary["total_events"] == 1101
+        assert summary["security_violations"] == 101
+        assert summary["event_types"] == {"command": 1000, "security_violation": 101}
+        assert summary["success_rate"] == pytest.approx(1000 / 1101)
+        assert summary["last_activity"] == now.isoformat()
+        dashboard = await logger.get_security_dashboard()
+        assert dashboard["total_events"] == 1102
+        assert dashboard["risk_distribution"] == {"high": 101, "low": 1001}
+        assert dashboard["active_users"] == 2
+        assert dashboard["authentication_failures"] == 4
+        assert dashboard["security_violations"] == 101
+        assert dashboard["top_violation_types"] == {"path": 101}
+
     async def test_dashboard_reports_real_risk_levels(self, sqlite_storage):
         """Risk distribution is no longer flattened to {"low": N}."""
         audit_logger = AuditLogger(sqlite_storage)

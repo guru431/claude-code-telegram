@@ -195,7 +195,6 @@ class ProjectThreadManager:
         reopen the same topic. Keep the mapping active after transient errors
         so the next reconciliation can retry.
         """
-        topic_closed = True
         try:
             await self._call_sync_api(
                 lambda: bot.close_forum_topic(
@@ -204,16 +203,16 @@ class ProjectThreadManager:
                 ),
             )
         except TelegramError as e:
-            if self._is_topic_unusable_error(e):
-                topic_closed = False
-            elif self._is_private_topics_unavailable_error(e):
+            if self._is_private_topics_unavailable_error(e):
                 raise PrivateTopicsUnavailableError(
                     "Private chat topics are not enabled for this bot chat."
                 ) from e
-            elif "not_modified" not in str(e).lower():
+            if (
+                not self._is_topic_unusable_error(e)
+                and "not_modified" not in str(e).lower()
+            ):
                 raise
-
-        if topic_closed:
+        else:
             result.closed += 1
         await self.repository.set_active(
             chat_id=stale.chat_id,
@@ -271,7 +270,7 @@ class ProjectThreadManager:
             if reopen_status == "failed":
                 result.failed += 1
                 return True
-            reopened = True
+            reopened = reopen_status == "reopened"
         elif probe_usable:
             # Active topic: optionally confirm it still exists. This is a write
             # call per topic, skipped on startup to avoid a 429 storm across
@@ -304,7 +303,7 @@ class ProjectThreadManager:
                 result.failed += 1
                 return True
             topic_name = project.name
-            renamed = True
+            renamed = rename_status == "renamed"
 
         await self.repository.upsert_mapping(
             project_slug=project.slug,
@@ -418,7 +417,7 @@ class ProjectThreadManager:
     async def _reopen_topic_if_possible(
         self, bot: Bot, mapping: ProjectThreadModel
     ) -> str:
-        """Reopen inactive topic. Returns reopened|unusable|failed."""
+        """Reopen inactive topic. Returns reopened|unchanged|unusable|failed."""
         try:
             await self._call_sync_api(
                 lambda: bot.reopen_forum_topic(
@@ -432,7 +431,7 @@ class ProjectThreadManager:
                 return "unusable"
             # Topic already open — Telegram returns "Topic_not_modified"
             if "not_modified" in str(e).lower():
-                return "reopened"
+                return "unchanged"
             logger.warning(
                 "Could not reopen topic",
                 chat_id=mapping.chat_id,
@@ -509,7 +508,7 @@ class ProjectThreadManager:
         mapping: ProjectThreadModel,
         target_name: str,
     ) -> str:
-        """Rename forum topic. Returns renamed|unusable|failed."""
+        """Rename forum topic. Returns renamed|unchanged|unusable|failed."""
         try:
             await self._call_sync_api(
                 lambda: bot.edit_forum_topic(
@@ -521,7 +520,7 @@ class ProjectThreadManager:
             return "renamed"
         except TelegramError as e:
             if "not_modified" in str(e).lower():
-                return "renamed"
+                return "unchanged"
             if self._is_topic_unusable_error(e):
                 return "unusable"
             logger.warning(

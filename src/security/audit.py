@@ -9,6 +9,8 @@ Features:
 
 import json
 import re
+from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -60,6 +62,12 @@ class AuditStorage:
         limit: int = 100,
     ) -> List[AuditEvent]:
         """Retrieve audit events with filters."""
+        raise NotImplementedError
+
+    def activity_groups(
+        self, start_time: datetime, user_id: int | None = None
+    ) -> AsyncIterator[tuple[AuditEvent, int]]:
+        """Yield the latest event and row count for each group in the window."""
         raise NotImplementedError
 
     async def get_security_violations(
@@ -126,6 +134,15 @@ class InMemoryAuditStorage(AuditStorage):
             reversed(filtered_events), key=lambda event: event.timestamp, reverse=True
         )
         return newest_first[:limit]
+
+    async def activity_groups(
+        self, start_time: datetime, user_id: int | None = None
+    ) -> AsyncIterator[tuple[AuditEvent, int]]:
+        for event in self.events:
+            if event.timestamp >= start_time and (
+                user_id is None or event.user_id == user_id
+            ):
+                yield event, 1
 
     async def get_security_violations(
         self,
@@ -233,6 +250,33 @@ class SQLiteAuditStorage(AuditStorage):
 
         return [self._row_to_event(row) for row in rows]
 
+    async def activity_groups(
+        self, start_time: datetime, user_id: int | None = None
+    ) -> AsyncIterator[tuple[AuditEvent, int]]:
+        # Group on payload only for events whose details contribute to the
+        # dashboard. Command arguments and file paths never leave SQLite.
+        query = """
+            SELECT user_id, event_type, success, risk_level,
+                   CASE WHEN event_type IN (
+                       'security_violation', 'auth_attempt', 'auth_rejections_suppressed'
+                   ) THEN event_data END AS group_details,
+                   MAX(timestamp) AS timestamp, COUNT(*) AS occurrences
+            FROM audit_log
+            WHERE timestamp >= ? AND (? IS NULL OR user_id = ?)
+            GROUP BY user_id, event_type, success, risk_level, group_details
+        """
+        async with self.storage.db_manager.get_connection() as conn:
+            async with conn.execute(query, (start_time, user_id, user_id)) as cursor:
+                async for row in cursor:
+                    data = dict(row)
+                    count = data.pop("occurrences")
+                    data["event_data"] = data.pop("group_details")
+                    event = self._row_to_event(data)
+                    # MAX loses SQLite's TIMESTAMP converter on legacy UTC rows.
+                    if event.timestamp.tzinfo is None:
+                        event.timestamp = event.timestamp.replace(tzinfo=UTC)
+                    yield event, count
+
     async def get_security_violations(
         self,
         user_id: Optional[int] = None,
@@ -313,6 +357,19 @@ class AuditLogger:
             success=success,
             reason=reason,
             suppressed_attempts=suppressed_attempts,
+        )
+
+    async def log_suppressed_rejections(self, user_id: int, count: int) -> None:
+        """Flush an expired throttle window without inventing another attempt."""
+        await self.storage.store_event(
+            AuditEvent(
+                timestamp=datetime.now(UTC),
+                user_id=user_id,
+                event_type="auth_rejections_suppressed",
+                success=False,
+                details={"suppressed_attempts": count},
+                risk_level="medium",
+            )
         )
 
     async def log_session_event(
@@ -555,90 +612,59 @@ class AuditLogger:
     ) -> Dict[str, Any]:
         """Get activity summary for user."""
         start_time = datetime.now(UTC) - timedelta(hours=hours)
-        events = await self.storage.get_events(
-            user_id=user_id, start_time=start_time, limit=1000
-        )
+        types: Counter[str] = Counter()
+        risks: Counter[str] = Counter()
+        latest = None
+        successful = 0
+        async for event, count in self.storage.activity_groups(start_time, user_id):
+            types[event.event_type] += count
+            risks[event.risk_level] += count
+            if event.success:
+                successful += count
+            if latest is None or event.timestamp > latest:
+                latest = event.timestamp
 
-        # Aggregate statistics
-        summary: Dict[str, Any] = {
+        total = types.total()
+        return {
             "user_id": user_id,
             "period_hours": hours,
-            "total_events": len(events),
-            "event_types": {},
-            "risk_levels": {},
-            "success_rate": 0,
-            "security_violations": 0,
-            "last_activity": None,
+            "total_events": total,
+            "event_types": dict(types),
+            "risk_levels": dict(risks),
+            "success_rate": successful / total if total else 0,
+            "security_violations": types["security_violation"],
+            "last_activity": latest.isoformat() if latest else None,
         }
-
-        if events:
-            summary["last_activity"] = events[0].timestamp.isoformat()
-
-            successful_events = 0
-            for event in events:
-                # Count by type
-                event_type = event.event_type
-                summary["event_types"][event_type] = (
-                    summary["event_types"].get(event_type, 0) + 1
-                )
-
-                # Count by risk level
-                risk_level = event.risk_level
-                summary["risk_levels"][risk_level] = (
-                    summary["risk_levels"].get(risk_level, 0) + 1
-                )
-
-                # Count successes
-                if event.success:
-                    successful_events += 1
-
-                # Count security violations
-                if event.event_type == "security_violation":
-                    summary["security_violations"] += 1
-
-            summary["success_rate"] = successful_events / len(events)
-
-        return summary
 
     async def get_security_dashboard(self) -> Dict[str, Any]:
         """Get security dashboard data."""
         # Get recent events (last 24 hours)
         start_time = datetime.now(UTC) - timedelta(hours=24)
-        recent_events = await self.storage.get_events(start_time=start_time, limit=1000)
+        users = set()
+        risks: Counter[str] = Counter()
+        violations: Counter[str] = Counter()
+        failures = 0
+        async for event, count in self.storage.activity_groups(start_time):
+            users.add(event.user_id)
+            risks[event.risk_level] += count
+            if event.event_type == "security_violation":
+                violations[event.details.get("violation_type", "unknown")] += count
+            elif not event.success and event.event_type in {
+                "auth_attempt",
+                "auth_rejections_suppressed",
+            }:
+                if event.event_type == "auth_attempt":
+                    failures += count
+                suppressed = event.details.get("suppressed_attempts", 0)
+                if isinstance(suppressed, int) and suppressed > 0:
+                    failures += count * suppressed
 
-        # Get security violations from the SAME 24h window. Without start_time
-        # these were counted all-time and inflated every "24_hours" number.
-        violations = await self.storage.get_security_violations(
-            limit=100, start_time=start_time
-        )
-
-        dashboard: Dict[str, Any] = {
+        return {
             "period": "24_hours",
-            "total_events": len(recent_events),
-            "security_violations": len(violations),
-            "active_users": len(set(e.user_id for e in recent_events)),
-            "risk_distribution": {},
-            "top_violation_types": {},
-            "authentication_failures": 0,
+            "total_events": risks.total(),
+            "security_violations": violations.total(),
+            "active_users": len(users),
+            "risk_distribution": dict(risks),
+            "top_violation_types": dict(violations),
+            "authentication_failures": failures,
         }
-
-        # Analyze events
-        for event in recent_events:
-            # Risk distribution
-            risk = event.risk_level
-            dashboard["risk_distribution"][risk] = (
-                dashboard["risk_distribution"].get(risk, 0) + 1
-            )
-
-            # Authentication failures
-            if event.event_type == "auth_attempt" and not event.success:
-                dashboard["authentication_failures"] += 1
-
-        # Analyze violations
-        for violation in violations:
-            violation_type = violation.details.get("violation_type", "unknown")
-            dashboard["top_violation_types"][violation_type] = (
-                dashboard["top_violation_types"].get(violation_type, 0) + 1
-            )
-
-        return dashboard

@@ -64,6 +64,41 @@ class TestNotificationService:
         await service.handle_response(event)
         assert service._send_queue.qsize() == 1
 
+    async def test_memory_backlog_is_bounded_even_while_sending(
+        self, service, monkeypatch
+    ):
+        log = MagicMock()
+        monkeypatch.setattr(service_module, "logger", log)
+        limit = service._send_queue.maxsize
+        assert limit > 0
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocked(event):
+            started.set()
+            await release.wait()
+            return ["delivered"]
+
+        service._deliver = AsyncMock(side_effect=blocked)
+        for _ in range(limit):
+            await service.handle_response(AgentResponseEvent(chat_id=100, text="x"))
+        excess = AgentResponseEvent(chat_id=100, text="private")
+        await service.handle_response(excess)
+        assert service._send_queue.qsize() == limit
+        assert log.error.call_args.kwargs["event_id"] == excess.id
+        assert "private" not in str(log.error.call_args)
+        await service.start()
+        try:
+            await started.wait()
+            assert service._send_queue.qsize() > 0
+            while not service._send_queue.full():
+                await service.handle_response(AgentResponseEvent(chat_id=100, text="x"))
+        finally:
+            release.set()
+            await service.stop()
+        assert service._send_queue.empty()
+        assert service._deliver.await_count > limit
+
     async def test_invalid_parse_mode_retains_diagnostic_in_outbox(
         self, event_bus, mock_bot, notification_db
     ):

@@ -18,7 +18,8 @@ from src.storage.database import DatabaseManager
 from src.storage.repositories import ProjectThreadRepository
 
 
-async def test_stale_topic_already_deleted_is_only_deactivated(tmp_path):
+@pytest.mark.parametrize("reason", ["message thread not found", "Topic_not_modified"])
+async def test_stale_topic_already_gone_or_closed_is_only_deactivated(reason):
     from unittest.mock import MagicMock
 
     from src.projects.thread_manager import TopicSyncResult
@@ -30,7 +31,7 @@ async def test_stale_topic_already_deleted_is_only_deactivated(tmp_path):
         MagicMock(), repository, sync_action_interval_seconds=0.0
     )
     bot = AsyncMock()
-    bot.close_forum_topic.side_effect = TelegramError("message thread not found")
+    bot.close_forum_topic.side_effect = TelegramError(reason)
     stale = ProjectThreadModel("gone", 123, 456, "Gone")
     result = TopicSyncResult()
 
@@ -202,8 +203,9 @@ async def test_sync_private_topics_unavailable_raises(
         await manager.sync_topics(bot, chat_id=123456)
 
 
+@pytest.mark.parametrize("already_named", [True, False])
 async def test_sync_renames_existing_topic_and_updates_mapping(
-    tmp_path: Path, db_manager
+    tmp_path: Path, db_manager, already_named
 ) -> None:
     """When project name changes, manager renames topic and stores new name."""
     approved = tmp_path / "projects"
@@ -231,12 +233,14 @@ async def test_sync_renames_existing_topic_and_updates_mapping(
     bot.create_forum_topic = AsyncMock()
     bot.reopen_forum_topic = AsyncMock()
     bot.edit_forum_topic = AsyncMock()
+    if already_named:
+        bot.edit_forum_topic.side_effect = TelegramError("Topic_not_modified")
 
     result = await manager.sync_topics(bot, chat_id=42)
     mapping = await repo.get_by_chat_project(42, "app1")
 
-    assert result.reused == 0
-    assert result.renamed == 1
+    assert result.reused == int(already_named)
+    assert result.renamed == int(not already_named)
     assert result.failed == 0
     assert mapping is not None
     assert mapping.topic_name == "Pretty Name"
@@ -495,7 +499,8 @@ async def test_sync_reopen_already_open_topic_not_modified(
     result = await manager.sync_topics(bot, chat_id=42)
     mapping = await repo.get_by_chat_project(42, "app1")
 
-    assert result.reopened == 1
+    assert result.reopened == 0
+    assert result.reused == 1
     assert result.failed == 0
     assert mapping is not None
     assert mapping.is_active is True

@@ -47,6 +47,10 @@ RETRY_BACKOFF_SECONDS = 1.0
 # outbox is retried without rerunning the agent or resending completed chunks.
 DELIVERY_RETRY_SECONDS = 300.0
 RETRY_SWEEP_INTERVAL_SECONDS = 60.0
+# A sender waiting on chat locks must not turn a bounded queue into an
+# unbounded collection of pending delivery tasks.
+_MEMORY_QUEUE_SIZE = 256
+_MAX_PENDING_DELIVERIES = 16
 
 
 # Sentinel enqueued by stop() to wake an idle sender promptly without
@@ -101,7 +105,9 @@ class NotificationService:
         self.bot = bot
         self.default_chat_ids = default_chat_ids or []
         self.db_manager = db_manager
-        self._send_queue: asyncio.Queue[AgentResponseEvent] = asyncio.Queue()
+        self._send_queue: asyncio.Queue[AgentResponseEvent] = asyncio.Queue(
+            maxsize=0 if db_manager else _MEMORY_QUEUE_SIZE
+        )
         self._last_send_per_chat: dict[int, float] = {}
         self._chat_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._active_sends = asyncio.Semaphore(4)
@@ -157,7 +163,9 @@ class NotificationService:
                 pass
         task = self._sender_task
         if task:
-            self._send_queue.put_nowait(_SHUTDOWN)
+            # A full queue already guarantees the worker can wake up.
+            if not self._send_queue.full():
+                self._send_queue.put_nowait(_SHUTDOWN)
             try:
                 await asyncio.wait_for(task, timeout=_STOP_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
@@ -223,7 +231,14 @@ class NotificationService:
                         ),
                     )
                 await conn.commit()
-        await self._send_queue.put(event)
+        try:
+            self._send_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            logger.error(
+                "In-memory notification queue full, dropping response",
+                event_id=event.id,
+                originating_event_id=event.originating_event_id,
+            )
 
     async def _requeue_pending(self, *, only_due: bool) -> None:
         """Claim failed tails, or all pending deliveries during startup recovery."""
@@ -296,15 +311,16 @@ class NotificationService:
                 failed += outcomes.count("failed")
 
         async with asyncio.TaskGroup() as deliveries:
-            while self._running:
+            pending: set[asyncio.Task[None]] = set()
+            while self._running or not self._send_queue.empty():
+                if len(pending) >= _MAX_PENDING_DELIVERIES:
+                    await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 event = await self._send_queue.get()
                 if event is _SHUTDOWN:
-                    break
-                deliveries.create_task(send(event, draining=not self._running))
-            while not self._send_queue.empty():
-                event = self._send_queue.get_nowait()
-                if event is not _SHUTDOWN:
-                    deliveries.create_task(send(event, draining=True))
+                    continue
+                task = deliveries.create_task(send(event, draining=not self._running))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
         if delivered or deferred or failed:
             logger.info(
                 "Drained queued notifications on shutdown",

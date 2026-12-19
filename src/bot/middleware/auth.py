@@ -16,8 +16,7 @@ logger = structlog.get_logger()
 # (AUDIT_LOG_RETENTION_DAYS=365), for rows that all say the same thing.
 _REJECTION_REPLY_WINDOW = 60.0
 # user_id -> (window start, attempts suppressed since the window's logged row).
-# The suppressed count is not discarded: it is written out with the next window's
-# row, so the audit trail still shows the true volume of a flood.
+# Carry suppressed attempts on the next rejection or flush them on eviction.
 _rejection_state: Dict[int, Tuple[float, int]] = {}
 # Timestamp of the last eviction sweep over ``_rejection_state``. The sweep
 # is O(len(map)), so it is throttled to once per window: without throttling a
@@ -36,10 +35,11 @@ def _should_report_rejection(user_id: int, now: float) -> Tuple[bool, int]:
     accompanying ``suppressed`` count covers the attempts silently absorbed since
     the previous reported one.
     """
-    window_start, suppressed = _rejection_state.get(user_id, (0.0, 0))
-    if now - window_start >= _REJECTION_REPLY_WINDOW:
+    previous = _rejection_state.get(user_id)
+    if previous is None or now - previous[0] >= _REJECTION_REPLY_WINDOW:
         _rejection_state[user_id] = (now, 0)
-        return True, suppressed
+        return True, previous[1] if previous else 0
+    window_start, suppressed = previous
     _rejection_state[user_id] = (window_start, suppressed + 1)
     return False, 0
 
@@ -157,19 +157,27 @@ async def auth_middleware(handler: Callable, event: Any, data: Dict[str, Any]) -
 
         global _last_rejection_gc
         now = time.monotonic()
-        # Evict entries older than the throttle window so the map stays bounded
-        # under a stream of distinct unauthorized senders. Entries past the
-        # window are no longer throttling anything, so dropping them is safe.
-        # The sweep itself runs at most once per window to keep per-message
-        # cost O(1).
+        # Roll this sender over first so its count goes on the new window's row.
+        report, suppressed = _should_report_rejection(user_id, now)
         if now - _last_rejection_gc >= _REJECTION_REPLY_WINDOW:
             _last_rejection_gc = now
             stale_cutoff = now - _REJECTION_REPLY_WINDOW
-            stale = [u for u, (t, _) in _rejection_state.items() if t < stale_cutoff]
-            for uid in stale:
-                _rejection_state.pop(uid, None)
+            expired = [
+                (uid, count)
+                for uid, (start, count) in _rejection_state.items()
+                if start < stale_cutoff
+            ]
+            # Remove all stale windows before yielding to a concurrent update.
+            for uid, _ in expired:
+                del _rejection_state[uid]
+            for uid, count in expired:
+                if not count:
+                    continue
+                if audit_logger:
+                    await audit_logger.log_suppressed_rejections(uid, count)
+                else:
+                    logger.warning("Suppressed rejections", user_id=uid, count=count)
 
-        report, suppressed = _should_report_rejection(user_id, now)
         if report:
             if audit_logger:
                 await audit_logger.log_auth_attempt(
