@@ -6,16 +6,12 @@ from typing import Any, Dict
 
 
 def _annotated_fields(cls: type) -> Dict[str, Any]:
-    """Return ``{name: value}`` for each annotated field on *cls*.
-
-    Driving the dict from ``__annotations__`` means subclasses can add
-    type-annotated overrides without explicit values being filtered out
-    by ``cls.__dict__`` lookups, and annotations-only fields (without a
-    default value) are still picked up via ``getattr`` if present on a
-    parent class.
-    """
+    """Read annotated defaults from the class hierarchy, respecting overrides."""
     return {
-        name: getattr(cls, name) for name in cls.__annotations__ if hasattr(cls, name)
+        name: getattr(cls, name)
+        for base in reversed(cls.__mro__)
+        for name in getattr(base, "__annotations__", {})
+        if hasattr(cls, name)
     }
 
 

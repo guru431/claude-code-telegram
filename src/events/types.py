@@ -6,7 +6,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from weakref import WeakKeyDictionary
 
+import structlog
+
 from .bus import Event, EventBus
+
+logger = structlog.get_logger()
 
 MAX_WEBHOOK_ATTEMPTS = 3
 _webhook_inflight: WeakKeyDictionary[EventBus, set[str]] = WeakKeyDictionary()
@@ -20,10 +24,13 @@ def webhook_inflight(bus: EventBus) -> set[str]:
 def next_webhook_attempt_stamp(now: datetime, previous: str | None) -> str:
     """Advance the persisted attempt stamp even when the clock repeats."""
     if previous is not None:
-        previous_time = datetime.fromisoformat(previous)
-        if previous_time.tzinfo is None:
-            previous_time = previous_time.replace(tzinfo=UTC)
-        now = max(now, previous_time + timedelta(microseconds=1))
+        try:
+            previous_time = datetime.fromisoformat(previous)
+            if previous_time.tzinfo is None:
+                previous_time = previous_time.replace(tzinfo=UTC)
+            now = max(now, previous_time + timedelta(microseconds=1))
+        except (ValueError, OverflowError):
+            logger.warning("Invalid webhook attempt timestamp, using current time")
     return now.astimezone(UTC).isoformat()
 
 

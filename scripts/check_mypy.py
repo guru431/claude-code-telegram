@@ -19,7 +19,11 @@ def main() -> int:
     baseline = Counter(baseline_path.read_text(encoding="utf-8").splitlines())
     new_errors = 0
     for line in output.splitlines():
-        diagnostic = json.loads(line)
+        try:
+            diagnostic = json.loads(line)
+        except json.JSONDecodeError:
+            print(f"Unexpected mypy output: {line}")
+            return status or 1
         if diagnostic["severity"] != "error":
             continue
         path = diagnostic["file"].replace("\\", "/")

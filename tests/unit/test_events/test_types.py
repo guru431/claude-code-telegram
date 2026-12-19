@@ -1,12 +1,24 @@
 """Tests for event types."""
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from src.events.types import (
     AgentResponseEvent,
     ScheduledEvent,
     WebhookEvent,
+    next_webhook_attempt_stamp,
 )
+
+
+def test_webhook_attempt_stamp_recovers_corruption_and_advances() -> None:
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    stamp = next_webhook_attempt_stamp(now, "invalid")
+    assert stamp == now.isoformat()
+    assert (
+        next_webhook_attempt_stamp(now, stamp)
+        == (now + timedelta(microseconds=1)).isoformat()
+    )
 
 
 class TestEventTypes:

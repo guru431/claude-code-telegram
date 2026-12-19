@@ -16,6 +16,17 @@ def test_development_config():
     assert config_dict["rate_limit_requests"] == 100
 
 
+def test_subclass_inherits_fields_and_keeps_overrides():
+    class CustomDevelopment(DevelopmentConfig):
+        debug: bool = False
+        log_level: str
+
+    assert CustomDevelopment.as_dict() == {
+        **DevelopmentConfig.as_dict(),
+        "debug": False,
+    }
+
+
 def test_testing_config():
     """Test testing configuration values."""
     config_dict = TestingConfig.as_dict()

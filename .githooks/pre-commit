@@ -14,7 +14,10 @@ fail=0
 # ACMR, not just A: renaming an already-tracked file to .env / id_rsa reports
 # as R, and editing a sensitive file committed before this hook existed
 # reports as M -- both would otherwise skip the filename check entirely.
-added=$(git diff --cached --name-only --diff-filter=ACMR || true)
+if ! added=$(git diff --cached --name-only --diff-filter=ACMR); then
+  echo "BLOCKED: cannot inspect staged filenames." >&2
+  exit 1
+fi
 if [ -n "$added" ]; then
   bad=$(printf '%s\n' "$added" \
     | grep -iE '(^|/)(\.env(\.[A-Za-z0-9]+)?$|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|id_rsa|id_ed25519|id_dsa|vault\.env|\.sanitize-patterns$)' \
@@ -31,7 +34,10 @@ fi
 # "@@ ... @@" hunk header, so an already-committed placeholder shown there was
 # flagged as a new secret. Context and removed lines are, by definition, not
 # what this commit publishes.
-diff_content=$(git diff --cached --unified=0 -- . ':(exclude).githooks/' 2>/dev/null || git diff --cached --unified=0)
+if ! diff_content=$(git diff --cached --unified=0 -- . ':(exclude).githooks/'); then
+  echo "BLOCKED: cannot inspect staged changes." >&2
+  exit 1
+fi
 diff_content=$(printf '%s\n' "$diff_content" | grep '^+' | grep -v '^+++ ' || true)
 
 # 2) High-confidence secret/token formats (generic, very low false-positive)
