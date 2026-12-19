@@ -18,10 +18,8 @@ logger = logging.getLogger(__name__)
 # Turn off core.quotePath for every invocation. With it on (git's default),
 # non-ASCII paths come back C-quoted ("\320\244\320\260\320\271\320\273"), so
 # status and diff showed users mangled filenames that matched nothing on disk.
-# Passing it through GIT_CONFIG_* rather than "git -c ..." keeps the command
-# array — and therefore the SAFE_COMMANDS/DANGEROUS_PATTERNS checks below —
-# unchanged. Git before 2.31 ignores these variables, i.e. degrades to today's
-# behaviour rather than failing.
+# GIT_CONFIG_* keeps the argument list unchanged for the safety checks
+# below. Git before 2.31 ignores these variables.
 _GIT_ENV = {
     **os.environ,
     "GIT_CONFIG_COUNT": "1",
@@ -87,15 +85,6 @@ class GitIntegration:
     # (e.g. blocked on a credential/network prompt) waits forever.
     COMMAND_TIMEOUT: float = 30.0
 
-    # Dangerous patterns to block
-    DANGEROUS_PATTERNS = [
-        r"--exec",
-        r"--upload-pack",
-        r"--receive-pack",
-        r"-c\s*core\.gitProxy",
-        r"-c\s*core\.sshCommand",
-    ]
-
     # Options that take an otherwise read-only subcommand outside the
     # repository: ``diff --no-index A B`` prints any two files on the host,
     # ``--output=FILE`` writes the result wherever it is told.
@@ -107,7 +96,13 @@ class GitIntegration:
     # No option list closes that, so repo config is trusted exactly as a git
     # client in a terminal trusts it; a repository copied in together with a
     # foreign .git directory is as unsafe here as there.
-    FORBIDDEN_OPTIONS = ("--no-index", "--output")
+    FORBIDDEN_OPTIONS = (
+        "--no-index",
+        "--output",
+        "--exec-path",
+        "--upload-pack",
+        "--receive-pack",
+    )
 
     # ``branch`` and ``remote`` only list with these arguments. Any other form
     # creates, renames or deletes a ref or a remote (``branch -D``, ``remote
@@ -164,12 +159,6 @@ class GitIntegration:
         if subcommand not in self.SAFE_COMMANDS:
             raise SecurityError(f"Unsafe git command: {subcommand}")
         self._validate_arguments(subcommand, command[2:])
-
-        # Check for dangerous patterns
-        cmd_str = " ".join(command)
-        for pattern in self.DANGEROUS_PATTERNS:
-            if re.search(pattern, cmd_str, re.IGNORECASE):
-                raise SecurityError(f"Dangerous pattern detected: {pattern}")
 
         # Validate working directory
         try:
@@ -238,8 +227,14 @@ class GitIntegration:
         # unambiguous prefix of a long option (``--no-ind``, ``--outp=FILE``),
         # so a forbidden option is matched by prefix, not by its full name.
         options = args[: args.index("--")] if "--" in args else args
-        for option in options:
-            name = option.split("=", 1)[0]
+        for index, option in enumerate(options):
+            # A config override can be one argument or two (-c key=value).
+            candidate = option
+            if option == "-c" and index + 1 < len(options):
+                candidate += options[index + 1]
+            if re.match(r"-c\s*core\.(gitProxy|sshCommand)(?:=|$)", candidate, re.I):
+                raise SecurityError("Unsafe git configuration override")
+            name = option.split("=", 1)[0].lower()
             if len(name) > 2 and any(
                 forbidden.startswith(name) for forbidden in self.FORBIDDEN_OPTIONS
             ):

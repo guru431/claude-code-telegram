@@ -371,17 +371,18 @@ _LAUNCHER_WRAPPERS: Set[str] = {
     "do",
 }
 
-# Wrappers that take a numeric/value operand of their own *before* the wrapped
-# command (e.g. ``timeout 5 cmd``, ``nice -n 10 cmd``, ``ionice -c2 cmd``,
-# ``chrt -f 99 cmd``). After consuming the wrapper's flags we also skip a
-# single bare numeric operand so the real command lands as the base command.
+# Only one duration or priority can precede the wrapped command. Options
+# with their own values are handled separately below.
 _WRAPPERS_WITH_NUMERIC_OPERAND: Set[str] = {"timeout", "nice", "ionice", "chrt"}
 
-# Separated flags that take an argument of their own (the next token) for
-# wrappers *outside* _WRAPPERS_WITH_NUMERIC_OPERAND. Without dropping the
+# Flags that take an argument of their own. Without dropping the
 # operand too, ``sudo -u user cat /etc/passwd`` leaves ``user`` as the base
 # command and the real ``cat /etc/passwd`` is never checked.
 _WRAPPER_OPERAND_FLAGS: dict[str, Set[str]] = {
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"},
+    "chrt": {"-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"},
     # Long spellings included: ``sudo --user nobody cat /etc/shadow`` must drop
     # ``nobody`` exactly as ``sudo -u nobody …`` does.
     "sudo": {
@@ -487,11 +488,21 @@ def _strip_launcher_wrappers(cmd_tokens: list[str]) -> _StrippedCommand:
         cmd_tokens = cmd_tokens[1:]
         # Skip the wrapper's own option flags (``-n``, ``-c2``, ``-f``, …) and
         # any standalone value that follows a separated flag (``-n 10``).
-        while cmd_tokens and cmd_tokens[0].startswith("-"):
+        numeric_pending = wrapper in _WRAPPERS_WITH_NUMERIC_OPERAND
+        options_done = False
+        while cmd_tokens:
+            # Options can appear on either side of the duration or priority.
+            if numeric_pending and re.fullmatch(r"\d+(\.\d+)?[a-zA-Z]?", cmd_tokens[0]):
+                cmd_tokens = cmd_tokens[1:]
+                numeric_pending = False
+                continue
+            if options_done or not cmd_tokens[0].startswith("-"):
+                break
             flag = cmd_tokens[0]
             cmd_tokens = cmd_tokens[1:]
             if flag == "--":
-                break
+                options_done = True
+                continue
             name, sep, inline = flag.partition("=")
             # A short option can follow other short options in the same token.
             # The first option that takes a value consumes the rest of the token.
@@ -535,25 +546,6 @@ def _strip_launcher_wrappers(cmd_tokens: list[str]) -> _StrippedCommand:
                 if value and name in path_flags:
                     path_operands.append(value)
                 continue
-
-            # A separated numeric/value operand (``-n 10``, ``-c 2``) is the
-            # flag's argument, not the command — drop it too. Bundled forms
-            # (``-c2``) carry the value in the same token and need no extra skip.
-            if (
-                wrapper in _WRAPPERS_WITH_NUMERIC_OPERAND
-                and flag in {"-n", "-c", "-p", "-i", "-r", "-b", "-k", "-s"}
-                and cmd_tokens
-                and not cmd_tokens[0].startswith("-")
-            ):
-                cmd_tokens = cmd_tokens[1:]
-        # ``timeout``/``chrt`` take a bare positional operand (``timeout 5``,
-        # ``chrt 99`` rare) before the command; drop a single leading numeric.
-        if (
-            wrapper in _WRAPPERS_WITH_NUMERIC_OPERAND
-            and cmd_tokens
-            and re.match(r"^\d+(\.\d+)?[a-zA-Z]?$", cmd_tokens[0])
-        ):
-            cmd_tokens = cmd_tokens[1:]
     return _StrippedCommand(cmd_tokens, None, path_operands)
 
 

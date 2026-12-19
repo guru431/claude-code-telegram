@@ -55,6 +55,9 @@ DENY	xargs python3 -c 'import os'
 DENY	xargs -n 1 python3 -c 'import os'
 DENY	nohup node -e 'x'
 DENY	timeout 5 perl -e 'x'
+DENY	timeout 5 -k 2 cat ../../outside.txt
+DENY	timeout 5s --signal TERM cat ../../outside.txt
+ALLOW	timeout 5 -k 2 cat README.md
 DENY	eval 'rm -rf /etc'
 ALLOW	python3 script.py
 ALLOW	env python3 script.py

@@ -16,7 +16,6 @@ import lzma
 import os
 import re
 import shutil
-import sys
 import tarfile
 import uuid
 import zipfile
@@ -412,15 +411,8 @@ class FileHandler:
                     if total_size > MAX_ARCHIVE_BYTES:
                         raise ValueError("Archive too large")
 
-                    # Extract with security checks. PEP 706 added the
-                    # ``filter='data'`` argument in Python 3.12 — use it
-                    # when available; otherwise manually reject absolute
-                    # paths, parent-directory escapes and symlinks (where
-                    # linkname could point outside the extraction dir),
-                    # AND verify post-extract that resolved path is inside
-                    # extract_dir (catches paths like 'foo/../../etc' that
-                    # the substring check misses).
-                    use_data_filter = sys.version_info >= (3, 12)
+                    # Some Python 3.11 builds also provide the data filter.
+                    use_data_filter = hasattr(tarfile, "data_filter")
                     for member in members:
                         # Prevent path traversal via name
                         if member.name.startswith("/") or ".." in member.name:
@@ -434,11 +426,10 @@ class FileHandler:
                                 or ".." in linkname.split("/")
                             ):
                                 continue
-                            if not use_data_filter:
-                                # Without filter='data' we cannot safely
-                                # extract a link — skip rather than risk
-                                # escape on older Python.
-                                continue
+                        if not use_data_filter and not (
+                            member.isfile() or member.isdir()
+                        ):
+                            continue
 
                         if use_data_filter:
                             tf.extract(member, extract_dir, filter="data")
@@ -460,13 +451,12 @@ class FileHandler:
                             try:
                                 extracted = (extract_dir / member.name).resolve()
                                 extracted.relative_to(extract_dir_resolved)
-                            except (ValueError, OSError):
-                                # Suspicious — try to remove and skip.
-                                try:
-                                    (extract_dir / member.name).unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                                continue
+                            except (ValueError, OSError) as exc:
+                                # Never unlink a path whose parent may now point
+                                # outside the private directory cleaned in finally.
+                                raise ValueError(
+                                    "TAR member left the extraction directory"
+                                ) from exc
 
             elif ext in {".gz", ".bz2", ".xz"}:
                 # Standalone single-file compression (not a tar archive).

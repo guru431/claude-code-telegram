@@ -35,6 +35,18 @@ async def test_file_history_accepts_file_in_relative_repo(
     assert await git.get_file_history(relative_repo, "src/a.py") == []
 
 
+async def test_file_history_keeps_tabs_in_subject(tmp_path: Path) -> None:
+    git = _git(tmp_path)
+    log = (
+        "abcd\x1fauthor\x1f2026-01-01T00:00:00Z\x1ffirst\n1\t0\tfile\n"
+        "efab\x1fauthor\x1f2025-01-01T00:00:00Z\x1fsecond\twith\ttabs\n2\t3\tfile\n"
+    )
+    git.execute_git_command = AsyncMock(return_value=(log, ""))  # type: ignore[method-assign]
+    commits = await git.get_file_history(tmp_path, "file")
+    assert [c.message for c in commits] == ["first", "second\twith\ttabs"]
+    assert (commits[1].insertions, commits[1].deletions) == (2, 3)
+
+
 async def test_diff_accepts_file_in_relative_repo(
     relative_repo: Path, tmp_path: Path
 ) -> None:
@@ -107,6 +119,10 @@ class TestCommandGate:
             ["git", "diff", "--no-index", "/etc/shadow", "/dev/null"],
             # Writes the result to an arbitrary path.
             ["git", "log", "--output=/tmp/x"],
+            ["git", "log", "--exec=program"],
+            ["git", "log", "--upload-pack", "program"],
+            ["git", "log", "-c", "core.sshCommand=program"],
+            ["git", "log", "-ccore.gitProxy=program"],
             ["git", "show", "--output", "/tmp/x"],
             # Git accepts unambiguous prefixes of long options.
             ["git", "diff", "--no-ind", "a", "b"],
@@ -135,6 +151,8 @@ class TestCommandGate:
             ["git", "diff", "--staged", "--no-color", "--minimal"],
             # After ``--`` it is a pathspec, whatever it looks like.
             ["git", "diff", "--", "--output=notes.txt"],
+            ["git", "log", "--", "dir--exec-notes", "--receive-pack"],
+            ["git", "log", "--grep=--upload-pack"],
             ["git", "log", "--max-count=10", "--numstat", "--", "."],
         ],
     )

@@ -5,7 +5,8 @@ import stat
 import tarfile
 import zipfile
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -87,6 +88,33 @@ async def test_short_tar_suffixes_are_archives(
     assert handler._detect_file_type(archive) == "archive"
     result = await handler._process_archive(archive, "Review:")
     assert result.metadata["code_files"] == 1
+
+
+async def test_legacy_tar_aborts_if_target_changes_after_extraction(
+    handler: FileHandler, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    handler.temp_dir = tmp_path
+    member = tarfile.TarInfo("pkg/source.py")
+    archive = MagicMock()
+    archive.getmembers.return_value = [member]
+    opener = MagicMock()
+    opener.return_value.__enter__.return_value = archive
+    monkeypatch.setattr(file_handler_module, "tarfile", SimpleNamespace(open=opener))
+    resolve = Path.resolve
+
+    def resolve_target(path, *args, **kwargs):
+        if path.name == "source.py" and archive.extract.called:
+            return tmp_path / "outside.py"
+        return resolve(path, *args, **kwargs)
+
+    unlink = Mock()
+    monkeypatch.setattr(Path, "resolve", resolve_target)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(ValueError, match="extraction directory"):
+        await handler._process_archive(tmp_path / "input.tar", "Review")
+    archive.extract.assert_called_once()
+    unlink.assert_not_called()
+    assert not list(tmp_path.glob("extract_*"))
 
 
 def test_file_tree_is_cut_off_at_depth_limit(
