@@ -19,12 +19,10 @@ from src.bot.features.file_handler import (
 
 
 @pytest.fixture
-def handler() -> FileHandler:
-    """FileHandler with mocked config/security.
-
-    The archive/code/text processing paths under test only rely on
-    ``temp_dir`` and ``code_extensions``, set up in ``__init__``.
-    """
+def handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FileHandler:
+    """Create the upload directory in the test workspace."""
+    module_path = tmp_path / "src" / "bot" / "features" / "file_handler.py"
+    monkeypatch.setattr(file_handler_module, "__file__", str(module_path))
     return FileHandler(config=Mock(), security=Mock())
 
 
@@ -53,7 +51,6 @@ async def test_zip_with_directory_entries_extracts(
 async def test_zip_skips_a_member_when_its_parent_creation_conflicts(
     handler: FileHandler, tmp_path: Path, monkeypatch
 ):
-    handler.temp_dir = tmp_path
     archive = tmp_path / "project.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr("unavailable/input.py", "x = 1\n")
@@ -93,7 +90,6 @@ async def test_short_tar_suffixes_are_archives(
 async def test_legacy_tar_aborts_if_target_changes_after_extraction(
     handler: FileHandler, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    handler.temp_dir = tmp_path
     member = tarfile.TarInfo("pkg/source.py")
     archive = MagicMock()
     archive.getmembers.return_value = [member]
@@ -114,7 +110,7 @@ async def test_legacy_tar_aborts_if_target_changes_after_extraction(
         await handler._process_archive(tmp_path / "input.tar", "Review")
     archive.extract.assert_called_once()
     unlink.assert_not_called()
-    assert not list(tmp_path.glob("extract_*"))
+    assert not list(handler.temp_dir.glob("extract_*"))
 
 
 def test_file_tree_is_cut_off_at_depth_limit(
@@ -194,13 +190,11 @@ class TestUploadSizeLimit:
     """
 
     @pytest.fixture
-    def sized_handler(self, tmp_path: Path) -> FileHandler:
+    def sized_handler(self, handler: FileHandler) -> FileHandler:
         config = Mock()
         config.max_file_upload_size_mb = 1
         config.max_file_upload_size_bytes = 1024 * 1024
-        handler = FileHandler(config=config, security=Mock())
-        handler.temp_dir = tmp_path / "downloads"
-        handler.temp_dir.mkdir()
+        handler.config = config
         return handler
 
     def _document(self, payload: bytes, declared_size) -> Mock:
@@ -245,8 +239,7 @@ class TestUploadSizeLimit:
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
     async def test_download_dir_is_private(self, sized_handler):
-        """The shared parent sits in the system temp dir; the upload must not
-        be readable by other local users."""
+        """The upload must be readable only by its owner."""
         document = self._document(b"secret\n", declared_size=None)
 
         path = await sized_handler._download_file(document)
